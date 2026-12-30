@@ -50,6 +50,9 @@ luohe-bot/
 ├── LICENSE
 ├── .gitignore
 ├── .env.example
+├── docs/
+│   ├── retrieval-benchmark.md  # 检索方案评测报告
+│   └── benchmark/              # 评测结果 JSON
 └── linux/
     ├── luohe_watch.py    # 视觉值守主循环：OCR → 去重 → 触发 → 回复 → 发送
     ├── luohe_daemon.py   # 角色/提示词/触发规则/mcode 调用；也含 D-Bus 通知版值守
@@ -122,6 +125,10 @@ python3 luohe_daemon.py --reply 联系人 "测试"  # 离线看模型会回什�
 5. 提示词要求：先「原文：」逐字引用，再口语解释，末尾括号标出处。
 
 没有知识库文件时 `luohe_rag` 会自动静默跳过，不影响其他功能。
+
+### 检索方案评测
+
+2026-12-30 用 79 题大模型标定集（40 直问 + 39 口语改写，引文锚点判分）对比了纯 TF-IDF、现行三连招、bge-small / bge-base 单独与 RRF 融合的召回率与耗时：现行三连招 R@1 0.468 / R@3 0.646，bge-small 子段版 R@1 0.215 / R@3 0.443，RRF 融合 R@1 0.481 / R@3 0.633（口语改写有明显提升，专名略降）。详见 [docs/retrieval-benchmark.md](docs/retrieval-benchmark.md)，原始数值在 `docs/benchmark/`。
 
 ## 安全与隐私
 
