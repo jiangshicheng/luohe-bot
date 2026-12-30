@@ -606,15 +606,19 @@ def _needs_standard_retry(out):
 def make_reply(sender, content, is_private=False, effort=None, group=None, trace_id=None):
     prompt = make_prompt(sender, content, is_private=is_private, group=group, trace_id=trace_id)
     mode = pick_mode(content, group=group, effort=effort or pick_effort(content, group=group))
+    t_mode = time.time()
     model_out = mcode_exec(prompt, effort=effort, trace_id=trace_id, mode=mode)
     used_mode = mode
     retried = False
-    if mode == "lightweight" and MCODE_MODE == "auto" and _needs_standard_retry(model_out):
-        out2 = mcode_exec(prompt, effort=effort, trace_id=trace_id, mode="standard")
-        if (out2 or "").strip():
-            model_out = out2
-            used_mode = "standard_retry"
-            retried = True
+    if mode == "lightweight" and MCODE_MODE == "auto":
+        # 轻量快速返回空串（非超时）或回复里出现推脱话术 → 用标准会话重试一次
+        empty_fast = not (model_out or "").strip() and (time.time() - t_mode) < 20
+        if empty_fast or _needs_standard_retry(model_out):
+            out2 = mcode_exec(prompt, effort=effort, trace_id=trace_id, mode="standard")
+            if (out2 or "").strip():
+                model_out = out2
+                used_mode = "standard_retry"
+                retried = True
     text = clean_reply(model_out)
     fallback = False
     if text and _MODE_LEAK_RE.search(text):
