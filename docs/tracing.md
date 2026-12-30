@@ -32,6 +32,7 @@
 说明：
 
 - `should_reply` 是逐条消息判定（`msg_index` 对应 `recv.messages` 的下标）；`gate` / 检索 / 提示词针对合并后的 `merged`（最近最多 3 条去重后以 ` / ` 拼接），批量场景看 `path.batch` 与 `path.merged`。
+- 一帧里可能既有未触发消息也有触发消息（混合帧）：每条消息看自己的 `should_reply.ok` / `reason`，`path.batch` 是实际进入回复批次的条数（可能小于 `recv.count`），`final.replied` 描述整帧是否发出了回复。
 - 私聊消息不走 `should_reply` 规则，会记 `should_reply.reason="private"`。
 - 项目群（非夸夸群）的 `make_prompt` 本来就不做知识库检索，因此没有 `gate` / `retrieve` / `reference`。
 - 快捷回复（`path="quick"`）不调用模型，没有 `gate` / `prompt` / `mcode`，直接 `send` → `final`。
