@@ -1,0 +1,134 @@
+# 洛河大王八（洛书）· 微信值守机器人
+
+在 **Linux 桌面版微信**上「自己看、自己回」的群聊/私聊值守机器人：窗口 OCR + 通知双通道值守，带长期记忆、群成员画像、本地知识库 RAG（原文引用 + 出处），用 [MiniMax Code](https://github.com/MiniMax-AI) 的 `mcode exec` 当大脑。
+
+> 本项目来自一个真实运行的实例（梅花拳元旦视频项目助手「洛河大王八」，群友昵称「洛书」「大王」）。开源版已剔除所有个人数据与受版权保护的书籍语料，群名/联系人改为环境变量配置。
+
+## 特性
+
+- **双通道值守**：D-Bus 通知监听 + 视觉轮询（`_NET_WM_STATE_DEMANDS_ATTENTION` → 截图 OCR），前台窗口不弹通知也能看到新消息。
+- **OCR 防抖与去重**：气泡合并、群聊按昵称列切块、引用块/系统卡片过滤、模糊 diff 去重，避免 OCR 抖动导致重复回复。
+- **批量合并回复**：一批新消息去重后合并成一次 LLM 调用、只发一条回复；寒暄/确认类问题走快捷规则，0.05s 返回。
+- **多群人格 + 触发门控**：项目群提问/点名才回；夸夸群只接点名与练拳/夸夸相关，普通提问不抢答；私聊直接回。
+- **长期记忆**：`messages.jsonl` 积累对话，后台定时抽取项目卡 / 群档案 / 群成员画像（`luohe_memory.py`），写入 `memory/`。
+- **本地知识库 RAG**：`luohe_rag.py` 对自建《中国梅花桩》系列语料做 TF-IDF 检索 + 未登录词子串回退 + 字符覆盖率重排；命中后把带出处（书名·章·节·片段号·语料行号）的原文块注入提示词，要求先逐字引用原文再解释并标出处，答不上来就老实说「这个我先记下」。
+- **省电省额度**：短消息/夸夸群用低 effort，项目事务用高 effort；慢思考前先判要不要查书。
+
+## 架构
+
+```mermaid
+flowchart LR
+  subgraph W[微信值守]
+    A[新消息 / attention flag] --> B[scrot 截图 + RapidOCR]
+    B --> C[气泡合并 / 引用块剔除 / 模糊 diff]
+    C --> D{触发门控 should_reply}
+  end
+
+  subgraph R[知识库 RAG]
+    K[corpus.jsonl + index.npz<br/>TF-IDF 稀疏索引] --> S[余弦相似度 + 子串回退 + 覆盖率重排]
+    S --> P[top-3 原文片段<br/>≤520 字/段]
+    P --> X[reference_for 参考块<br/>书名·章·节·片段号·行号]
+  end
+
+  subgraph G[生成与发送]
+    T[提示词：人格 + 记忆 + 参考 + 消息] --> L[mcode exec]
+    L --> O[一条口语回复 / 带出处]
+    O --> V[linux_send：xdotool 粘贴发送]
+  end
+
+  D -->|触发| T
+  D -->|不触发| I[仅记录入库]
+  C -.-> K
+  X --> T
+```
+
+## 目录结构
+
+```text
+luohe-bot/
+├── README.md
+├── LICENSE
+├── .gitignore
+├── .env.example
+└── linux/
+    ├── luohe_watch.py    # 视觉值守主循环：OCR → 去重 → 触发 → 回复 → 发送
+    ├── luohe_daemon.py   # 角色/提示词/触发规则/mcode 调用；也含 D-Bus 通知版值守
+    ├── luohe_memory.py   # 记忆抽取 + 群成员画像
+    ├── luohe_rag.py      # 知识库触发门控 + 检索 + 带出处参考块
+    ├── kb_search.py      # TF-IDF 知识库检索（KnowledgeBase）
+    ├── linux_cu.py       # X11 操控层：scrot + tesseract + xdotool + xclip + wmctrl
+    ├── linux_send.py     # 打开指定会话并发送文本
+    ├── start.sh          # 启动（默认跑视觉值守）
+    └── stop.sh           # 停止
+```
+
+## 环境依赖
+
+- **系统**：带 X11 桌面环境的 Linux（在 Ubuntu + Xtigervnc `:1` 上实测），已安装并登录 Linux 版微信（实测 4.1.13，窗口最大化约 1600×873）。
+- **系统工具**：`scrot`、`tesseract`（含中文语言包）、`xdotool`、`xclip`、`wmctrl`、`dbus-monitor`（dbus 工具包）、Python 3.10+。
+- **Python 包**：`rapidocr_onnxruntime`（窗口 OCR）、`jieba`、`numpy`、`scipy`、`scikit-learn`（仅知识库 RAG 需要；缺失时 RAG 自动跳过）。
+- **大脑**：可无头运行的 `mcode` CLI（`mcode exec --output-format json`），默认路径 `~/.minimax-code/bin/mcode`，可用 `MCODE_BIN` 覆盖。
+
+## 快速开始
+
+```bash
+git clone https://github.com/<you>/luohe-bot.git
+cd luohe-bot
+cp .env.example linux/.env       # 改成你的会话名、联系人、模型
+# 安装依赖（建议 venv）
+pip install rapidocr_onnxruntime jieba numpy scipy scikit-learn
+cd linux
+bash start.sh
+tail -f watch.log
+```
+
+调试：
+
+```bash
+python3 luohe_watch.py --read              # 打印当前微信窗口 OCR 结果
+python3 luohe_watch.py --once              # 立即处理一帧
+python3 luohe_daemon.py --reply 联系人 "测试"  # 离线看模型会回什么（不操作微信）
+```
+
+## 配置（`.env`）
+
+| 变量 | 说明 | 默认 |
+| --- | --- | --- |
+| `LUOHE_PRIVATE_FOCUS` | 私聊对象（会话标题） | `主人` |
+| `LUOHE_FOCUS_GROUP` | 项目群名称（提问/点名才回） | `项目群` |
+| `LUOHE_KUAKUA_GROUP` | 夸夸群名称（只接点名 + 练拳夸夸） | `夸夸群` |
+| `MCODE_BIN` | `mcode` 可执行文件路径 | `~/.minimax-code/bin/mcode` |
+| `MCODE_MODEL` | 模型 | `minimax/DeepSeek-Flash` |
+| `MCODE_EFFORT` | 默认思考力度 | `max` |
+| `LUOHE_DISPLAY` | X11 DISPLAY | `:1` |
+| `LUOHE_XAUTHORITY` | XAUTHORITY 路径 | `$HOME/.Xauthority` |
+
+> 群名/联系人会与 OCR 读到的会话标题做包含匹配（容忍标点差异）。如果会话名不同，请在 `.env` / 环境变量里设置。
+
+## 知识库 RAG（可选）
+
+知识库文件因版权原因**不随仓库分发**。要启用查书能力，在 `linux/knowledge/<库名>/` 放：
+
+- `corpus.jsonl`：每行一块，字段 `{id, book, chapter, section, part, text, chars}`
+- `index.npz`：由 `sklearn.feature_extraction.text.TfidfVectorizer`（`jieba` 分词 + 1–2 gram）对每块 `book + chapter + section + part + text` 拟合后的稀疏矩阵与词表：`data, indices, indptr, shape, vocab`
+- `stamp.json`：构建指纹
+
+`luohe_rag.py` 的检索流程：
+
+1. `should_retrieve` 触发门控：强关键词直接查；群聊须「疑问词 + 练拳词」；私聊排除视频项目事务词；寒暄不查。
+2. 问句清洗（去 @昵称、疑问词尾巴）+ 少量同音校正。
+3. 检索打分：TF-IDF 余弦相似度 → 未登录词子串回退加权（专名/口诀）→ 查询字符覆盖率重排。
+4. `reference_for` 拼参考块：`〔来源：《书名》章 · 节（片段 #id，.../corpus.jsonl 第 N 行）〕原文……`，并附「同章节目录」帮助列全名录。
+5. 提示词要求：先「原文：」逐字引用，再口语解释，末尾括号标出处。
+
+没有知识库文件时 `luohe_rag` 会自动静默跳过，不影响其他功能。
+
+## 安全与隐私
+
+- 仓库 `.gitignore` 已排除 `memory/`、`messages.jsonl`、`group_raw.jsonl`、`*.log`、状态文件、`work/`、知识库数据与 `.env`。
+- 请勿提交 token、Cookie、聊天记录、群友资料。
+- 自动化操作个人微信存在账号风控风险，建议小号测试、谨慎使用；本项目仅供学习交流，使用后果自负。
+
+## License
+
+[MIT](LICENSE)
