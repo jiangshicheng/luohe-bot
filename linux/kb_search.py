@@ -48,6 +48,16 @@ def tokenize(text):
     return toks
 
 
+_TITLE_PUNCT = re.compile(r'[\s【】《》〈〉「」『』（）()：:·,，。.、\-—…!?！？\[\]]+')
+_CHAPTER_PREFIX = re.compile(r'^第[一二三四五六七八九十百\d]+[章节篇]')
+
+
+def _norm_title(s):
+    """标题归一化：去标点空白、去「第X章/节」前缀，方便与问句做子串匹配。"""
+    s = _TITLE_PUNCT.sub('', s or '')
+    return _CHAPTER_PREFIX.sub('', s)
+
+
 class KnowledgeBase:
     def __init__(self, kb_dir=KB_DIR):
         self.dir = kb_dir
@@ -55,6 +65,9 @@ class KnowledgeBase:
         self._vocab = None
         self._chunks = None
         self._idf = None
+        self._blobs = None
+        self._char_sets = None
+        self._titles = None
 
     # ------------------------------------------------------------ 加载
     def load(self):
@@ -67,6 +80,15 @@ class KnowledgeBase:
                 f'知识库未构建：{self.dir}\n先运行 scripts/build_knowledge.py')
 
         self._chunks = [json.loads(l) for l in io.open(corpus, encoding='utf-8')]
+        # 检索用「标题 + 正文」；引文/片段仍只用 text
+        self._blobs = []
+        for c in self._chunks:
+            head = ' '.join(x for x in (c.get('book', ''), c.get('chapter', ''),
+                                        c.get('section', ''), c.get('part', '')) if x)
+            self._blobs.append(head + '\n' + (c.get('text') or ''))
+        self._char_sets = [set(b) for b in self._blobs]
+        self._titles = [(_norm_title(c.get('section') or ''), _norm_title(c.get('chapter') or ''))
+                        for c in self._chunks]
 
         z = np.load(index, allow_pickle=True)
         from scipy.sparse import csr_matrix
@@ -120,7 +142,7 @@ class KnowledgeBase:
         for term in raw_terms:
             if term in self._pos:
                 continue
-            if any(term in c['text'] for c in self._chunks):
+            if any(term in b for b in self._blobs):
                 expanded.append(term)
             elif len(term) >= 5:
                 # 长口诀取滑窗片段，命中任一即算部分匹配（权重相应下调）
@@ -132,14 +154,14 @@ class KnowledgeBase:
         for term in raw_terms:
             if term in self._pos:
                 continue
-            hits_at = [i for i, c in enumerate(self._chunks) if term in c['text']]
+            hits_at = [i for i, b in enumerate(self._blobs) if term in b]
             if not hits_at:
                 continue
             weight = min(1.6, 0.42 * math.log((n + 1) / (len(hits_at) + 1)))
             if len(term) < 5:
                 weight *= 0.55      # 片段匹配，置信度打折
             for i in hits_at:
-                scores[i] += weight * min(self._chunks[i]['text'].count(term), 3)
+                scores[i] += weight * min(self._blobs[i].count(term), 3)
 
         if chapter:
             mask = np.array([chapter in (c['chapter'] + c.get('part', ''))
@@ -153,11 +175,23 @@ class KnowledgeBase:
         content_chars = {ch for ch in query if '一' <= ch <= '鿿'}
         if content_chars:
             cover = np.array([
-                len(content_chars & set(c['text'])) / len(content_chars)
-                for c in self._chunks
+                len(content_chars & cs) / len(content_chars)
+                for cs in self._char_sets
             ])
             # 覆盖率高但得分低的（恰好同句）要提上来，故用乘法合成而非加法
             scores = scores * (0.35 + 1.65 * cover ** 2)
+
+        # —— 标题命中加权：问句里点名了某章/某节（如「浑元论」「练拳须知」「根源经」），
+        # 该章/该节的块优先，避免被别处正文里顺带提到同名词的块挤下去。
+        qn = _norm_title(query)
+        if len(qn) >= 2:
+            boost = np.ones(len(self._chunks))
+            for i, (sec_n, chap_n) in enumerate(self._titles):
+                if sec_n and len(sec_n) >= 2 and (sec_n in qn or (len(qn) >= 2 and qn in sec_n)):
+                    boost[i] = 1.8
+                elif chap_n and len(chap_n) >= 2 and (chap_n in qn or qn in chap_n):
+                    boost[i] = 1.4
+            scores = scores * boost
 
         order = np.argsort(-scores)
         out = []
