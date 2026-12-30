@@ -10,10 +10,11 @@
 - **OCR 防抖与去重**：气泡合并、群聊按昵称列切块、引用块/系统卡片过滤、模糊 diff 去重，避免 OCR 抖动导致重复回复。
 - **批量合并回复**：一批新消息去重后合并成一次 LLM 调用、只发一条回复；寒暄/确认类问题走快捷规则，0.05s 返回。
 - **梅花拳知识查询助手**：统一身份是专门查梅花拳典籍的助手「洛河大王八」，能介绍自己手上有哪八本书、各自讲什么；问身份/书单/能查什么走快速规则直回，不耗模型。项目群提问/点名才回；夸夸群只接点名与练拳/夸夸相关，普通提问不抢答；私聊直接回。
-- **长期记忆**：`messages.jsonl` 积累对话，后台定时抽取项目卡 / 群档案 / 群成员画像（`luohe_memory.py`），写入 `memory/`。
+- **长期记忆**：`messages.jsonl` 积累对话，后台定时抽取项目卡 / 群档案 / 群成员画像（`luohe_memory.py`），写入 `memory/`；auto 区的旧条目超过 7 天或记忆卡超过上下文上限时，自动滚动归并成一条「历史摘要」（人工维护区永不动，保留最近若干条原文）。
 - **本地知识库 RAG**：`luohe_rag.py` 对自建《中国梅花桩》系列、《铁臂侠韩其昌——一代武林宗师》《梅花拳典籍》《梅花桩典籍之梅拳秘谱》《我的传奇人生——昆仑山上空的燕子》语料做 TF-IDF 检索 + 未登录词子串回退 + 字符覆盖率重排；命中后把带出处（书名·章·节·片段号·语料行号）的原文块注入提示词，要求先逐字引用原文再解释并标出处，答不上来就老实说「这个我先记下」。
 - **链路追踪**：每条新消息帧 / 通知分配 `trace_id`，把 `recv → should_reply → path → gate → retrieve → reference → prompt → mcode → reply → send → final` 各阶段事件写入 `traces.jsonl`（超 5 MB 自动轮转 `.1/.2/.3` 备份），用于复盘和门控标定。详见 [docs/tracing.md](docs/tracing.md)。
 - **省电省额度**：短消息/夸夸群用低 effort，项目事务用高 effort；慢思考前先判要不要查书。
+- **按需省 token**：`mcode --mode lightweight` 会话省去约 7 万字符的 systemPrompt / 工具 schema 固定开销但无工具；回复按内容分流（动手/系统/文件/进度类问题和长问题走标准会话，其余先轻量，轻量回复出现「查不到/先记下」等推脱话术时自动用标准重试），记忆抽取/画像/归并固定走轻量；可用 `MCODE_MODE=standard|lightweight|auto` 强制。
 
 ## 架构
 
@@ -62,6 +63,7 @@ luohe-bot/
     ├── luohe_memory.py   # 记忆抽取 + 群成员画像
     ├── luohe_rag.py      # 知识库触发门控 + 检索 + 带出处参考块
     ├── luohe_trace.py    # 链路追踪：trace_id + JSONL 阶段事件
+    ├── cleanup_sessions.py # 清理旧 mcode 单轮会话目录（cron 每日跑，默认 dry-run）
     ├── kb_search.py      # TF-IDF 知识库检索（KnowledgeBase）
     ├── linux_cu.py       # X11 操控层：scrot + tesseract + xdotool + xclip + wmctrl
     ├── linux_send.py     # 打开指定会话并发送文本
@@ -138,6 +140,7 @@ bash stop.sh      # docker compose down
 | `MCODE_BIN` | `mcode` 可执行文件路径 | `~/.minimax-code/bin/mcode` |
 | `MCODE_MODEL` | 模型 | `minimax/DeepSeek-Flash` |
 | `MCODE_EFFORT` | 默认思考力度 | `max` |
+| `MCODE_MODE` | mcode 会话模式：`auto` 按内容分流 / `standard` 完整会话 / `lightweight` 轻量会话 | `auto` |
 | `LUOHE_DISPLAY` | X11 DISPLAY | `:1` |
 | `LUOHE_XAUTHORITY` | XAUTHORITY 路径 | `$HOME/.Xauthority` |
 | `LUOHE_TRACE` | 链路追踪开关（`0` 关闭） | 开启 |
@@ -147,6 +150,8 @@ bash stop.sh      # docker compose down
 | `LUOHE_TRACE_BACKUPS` | 轮转备份份数（`.1`…`.N`） | `3` |
 
 > 群名/联系人会与 OCR 读到的会话标题做包含匹配（容忍标点差异）。如果会话名不同，请在 `.env` / 环境变量里设置。
+
+> 旧会话清理：`linux/cleanup_sessions.py` 只删 `~/.minimax/v2/sessions` 里「恰好 1 条 user 消息（单轮 exec）、无 `snapshots/`、超过 `--min-age-hours`」的会话目录，默认 dry-run，加 `--apply` 才真删（`--keep` 可保护指定 sessionId）。可加进 crontab 每天跑一次，例如 `15 3 * * * python3 cleanup_sessions.py --apply --min-age-hours 24 >> cleanup_sessions.log 2>&1`。
 
 ## 知识库 RAG（可选）
 

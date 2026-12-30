@@ -59,6 +59,7 @@ MCODE_BIN = os.environ.get("MCODE_BIN") or os.path.expanduser("~/.minimax-code/b
 MCODE_TIMEOUT = "2m"
 MCODE_MODEL = os.environ.get("MCODE_MODEL") or "minimax/DeepSeek-Flash"
 MCODE_EFFORT = os.environ.get("MCODE_EFFORT") or "max"
+MCODE_MODE = (os.environ.get("MCODE_MODE") or "auto").strip().lower()  # standard / lightweight / auto
 
 QUESTION_RE = re.compile(
     r"[?？]|吗|嘛|么|呢|怎么|怎样|如何|什么|啥|哪个|哪种|哪些|哪|谁|几|多少|为什么|为啥|"
@@ -405,12 +406,22 @@ def make_prompt(sender, content, is_private=False, group=None, trace_id=None):
     return prompt
 
 
-def mcode_exec(prompt, timeout=150, effort=None, trace_id=None):
-    """调云端 mcode exec 无头执行，返回最终文本（失败返回空串）。"""
+def mcode_exec(prompt, timeout=150, effort=None, trace_id=None, mode=None):
+    """调云端 mcode exec 无头执行，返回最终文本（失败返回空串）。
+
+    mode：standard（完整会话，带工具）/ lightweight（轻量对话，无工具 schema、技能和记忆块，
+    单次少约 7 万字符固定开销）。None 时按 MCODE_MODE（standard/lightweight/auto），
+    auto 落到 standard；make_reply 会按 pick_mode 显式传模式。
+    """
     eff = effort or MCODE_EFFORT
+    md = (mode if mode is not None else MCODE_MODE).strip().lower()
+    if md not in ("standard", "lightweight"):
+        md = "standard"
     cmd = [MCODE_BIN, "exec", "--output-format", "json", "--timeout", MCODE_TIMEOUT,
-           "--model", MCODE_MODEL, "--effort", eff,
-           "--permission", "off", "--cwd", DATA_DIR, "--input", "-"]
+           "--model", MCODE_MODEL, "--effort", eff]
+    if md != "standard":
+        cmd += ["--mode", md]
+    cmd += ["--permission", "off", "--cwd", DATA_DIR, "--input", "-"]
     env = dict(os.environ)
     env["PATH"] = os.path.dirname(MCODE_BIN) + ":" + env.get("PATH", "")
     t0 = time.time()
@@ -419,7 +430,7 @@ def mcode_exec(prompt, timeout=150, effort=None, trace_id=None):
         if not trace_id:
             return
         trace.emit(trace_id, "mcode", status=status,
-                   ms=round((time.time() - t0) * 1000, 1), effort=eff,
+                   ms=round((time.time() - t0) * 1000, 1), effort=eff, mode=md,
                    model=MCODE_MODEL, timeout=timeout,
                    output_chars=len(out or ""), returncode=returncode,
                    remote_status=remote_status,
@@ -548,11 +559,66 @@ def pick_effort(content, group=None):
     return MCODE_EFFORT
 
 
+# 轻量/完整会话分流：标准会话每次带约 7 万字符固定开销（systemPrompt + 工具 schema）；
+# 轻量会话没有工具但省开销。动手/系统/文件/进度类问题和 effort=max 的长问题走 standard，
+# 其余先 lightweight；轻量回复里出现推脱话术时再用 standard 重试一次。
+_MODE_STANDARD_RE = re.compile(
+    r"服务器|cpu|内存|磁盘|硬盘|进程|负载|日志|文件|文件夹|目录|路径|脚本|运行|执行|命令|终端|"
+    r"端口|docker|容器|python|shell|bash|代码|统计|导出|下载|上传|网盘|链接|截图|ocr|"
+    r"看下|看看|查看|查一下|查下|找一下|搜索|联网|上网|帮我|整理|排版|word|excel|ppt|文档|表格|"
+    r"画像|进度|参数|系统环境|生成|处理|工具|skill",
+    re.I,
+)
+_DEFER_RE = re.compile(
+    r"先记下|确认清楚|再核|核实|确认准|查清楚|回头查|查不到|没查到|没有查到|无法查|没法查|"
+    r"看不了|看不到|没法看|无法查看|轻量(会话)?模式|标准会话|mode\s+standard|不硬默|"
+    r"先不.{0,6}(引|念|造|说死)|原文.{0,8}(没|未|无)"
+)
+_MODE_LEAK_RE = re.compile(r"轻量(会话)?模式|标准会话|mode\s+standard|--mode")
+
+
+def pick_mode(content, group=None, effort=None):
+    """按配置和内容选 mcode 会话模式（standard / lightweight）。
+
+    MCODE_MODE=standard|lightweight 时强制该模式；auto 时：
+      - 含动手/系统/文件/进度等关键词，或 effort=max 的长问题 → standard（保留工具与完整上下文）
+      - 其余（夸夸群日常、私聊短问答）→ 先 lightweight，答不上来再标准重试
+    """
+    cfg = MCODE_MODE
+    if cfg in ("standard", "lightweight"):
+        return cfg
+    t = strip_emoji_placeholders(content or "").strip()
+    if _MODE_STANDARD_RE.search(t):
+        return "standard"
+    if effort == MCODE_EFFORT:
+        return "standard"
+    return "lightweight"
+
+
+def _needs_standard_retry(out):
+    """轻量会话回复里出现「查不到/先记下/轻量模式看不了」这类推脱 → 用标准会话重试一次。"""
+    t = (out or "").strip()
+    if not t:
+        return False
+    return bool(_DEFER_RE.search(t))
+
+
 def make_reply(sender, content, is_private=False, effort=None, group=None, trace_id=None):
     prompt = make_prompt(sender, content, is_private=is_private, group=group, trace_id=trace_id)
-    model_out = mcode_exec(prompt, effort=effort, trace_id=trace_id)
+    mode = pick_mode(content, group=group, effort=effort or pick_effort(content, group=group))
+    model_out = mcode_exec(prompt, effort=effort, trace_id=trace_id, mode=mode)
+    used_mode = mode
+    retried = False
+    if mode == "lightweight" and MCODE_MODE == "auto" and _needs_standard_retry(model_out):
+        out2 = mcode_exec(prompt, effort=effort, trace_id=trace_id, mode="standard")
+        if (out2 or "").strip():
+            model_out = out2
+            used_mode = "standard_retry"
+            retried = True
     text = clean_reply(model_out)
     fallback = False
+    if text and _MODE_LEAK_RE.search(text):
+        text = ""
     if not text:
         text = "这个我先记下，确认清楚再回你～"
         fallback = True
@@ -567,7 +633,7 @@ def make_reply(sender, content, is_private=False, effort=None, group=None, trace
     if trace_id:
         trace.emit(trace_id, "reply", fallback=fallback, chars=len(text),
                    model_chars=len(model_out or ""), is_private=bool(is_private),
-                   prefixed=prefixed)
+                   prefixed=prefixed, mode=used_mode, retried=retried)
     return text
 
 
