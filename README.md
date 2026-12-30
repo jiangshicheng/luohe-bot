@@ -52,6 +52,7 @@ luohe-bot/
 ├── .env.example
 ├── docs/
 │   ├── retrieval-benchmark.md  # 检索方案评测报告
+│   ├── gate-eval.md            # 查书门控触发率评测报告
 │   └── benchmark/              # 评测结果 JSON
 └── linux/
     ├── luohe_watch.py    # 视觉值守主循环：OCR → 去重 → 触发 → 回复 → 发送
@@ -129,6 +130,10 @@ python3 luohe_daemon.py --reply 联系人 "测试"  # 离线看模型会回什�
 ### 检索方案评测
 
 2026-12-30 用 79 题大模型标定集（40 直问 + 39 口语改写，引文锚点判分）对比了纯 TF-IDF、现行三连招、bge-small / bge-base 单独与 RRF 融合的召回率与耗时：现行三连招 R@1 0.468 / R@3 0.646，bge-small 子段版 R@1 0.215 / R@3 0.443，RRF 融合 R@1 0.481 / R@3 0.633（口语改写有明显提升，专名略降）。详见 [docs/retrieval-benchmark.md](docs/retrieval-benchmark.md)，原始数值在 `docs/benchmark/`。
+
+### 查书门控评测
+
+`should_retrieve` 在 79 题标定集上私聊 79/79 触发、群聊（夸夸群路径）62/79（78.5%）；42 条人工构造的「不该查书」负样本上，群聊误触发 2/42（单字「气/功」误中「天气/功能」）、私聊误触发 12/42（宽口径设计，11 条带出无关参考块）。群聊门控后现行检索 R@1 0.468→0.367（被拦的 17 条本来有 8 条 R@1 能答对）；门控单次约 2 µs。详见 [docs/gate-eval.md](docs/gate-eval.md)，原始数值在 `docs/benchmark/gate_results.json`。
 
 ## 安全与隐私
 

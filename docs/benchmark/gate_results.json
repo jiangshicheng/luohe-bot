@@ -1,0 +1,410 @@
+{
+  "meta": {
+    "date": "2026-12-30",
+    "n_positives": 79,
+    "n_negatives": 42,
+    "n_probes": 5,
+    "kb_chunks": 627,
+    "gate_code": "luohe-bot/linux/luohe_rag.py: should_retrieve"
+  },
+  "positives": {
+    "all": {
+      "private": {
+        "n": 79,
+        "pass": 79,
+        "rate": 1.0,
+        "ci95": [
+          0.9536,
+          1.0
+        ]
+      },
+      "group": {
+        "n": 79,
+        "pass": 62,
+        "rate": 0.7848,
+        "ci95": [
+          0.6821,
+          0.8611
+        ]
+      }
+    },
+    "by_type": {
+      "literal": {
+        "private": {
+          "n": 40,
+          "pass": 40,
+          "rate": 1.0,
+          "ci95": [
+            0.9124,
+            1.0
+          ]
+        },
+        "group": {
+          "n": 40,
+          "pass": 31,
+          "rate": 0.775,
+          "ci95": [
+            0.625,
+            0.8768
+          ]
+        }
+      },
+      "paraphrase": {
+        "private": {
+          "n": 39,
+          "pass": 39,
+          "rate": 1.0,
+          "ci95": [
+            0.9103,
+            1.0
+          ]
+        },
+        "group": {
+          "n": 39,
+          "pass": 31,
+          "rate": 0.7949,
+          "ci95": [
+            0.6447,
+            0.8922
+          ]
+        }
+      }
+    },
+    "by_book": {
+      "中国梅花桩器械的练法": {
+        "n": 16,
+        "private": {
+          "n": 16,
+          "pass": 16,
+          "rate": 1.0,
+          "ci95": [
+            0.8064,
+            1.0
+          ]
+        },
+        "group": {
+          "n": 16,
+          "pass": 12,
+          "rate": 0.75,
+          "ci95": [
+            0.505,
+            0.8982
+          ]
+        }
+      },
+      "中国梅花桩成拳大法": {
+        "n": 15,
+        "private": {
+          "n": 15,
+          "pass": 15,
+          "rate": 1.0,
+          "ci95": [
+            0.7961,
+            1.0
+          ]
+        },
+        "group": {
+          "n": 15,
+          "pass": 8,
+          "rate": 0.5333,
+          "ci95": [
+            0.3012,
+            0.7519
+          ]
+        }
+      },
+      "中国梅花桩文武大法": {
+        "n": 32,
+        "private": {
+          "n": 32,
+          "pass": 32,
+          "rate": 1.0,
+          "ci95": [
+            0.8928,
+            1.0
+          ]
+        },
+        "group": {
+          "n": 32,
+          "pass": 27,
+          "rate": 0.8438,
+          "ci95": [
+            0.6825,
+            0.9314
+          ]
+        }
+      },
+      "中国梅花桩训练大法": {
+        "n": 16,
+        "private": {
+          "n": 16,
+          "pass": 16,
+          "rate": 1.0,
+          "ci95": [
+            0.8064,
+            1.0
+          ]
+        },
+        "group": {
+          "n": 16,
+          "pass": 15,
+          "rate": 0.9375,
+          "ci95": [
+            0.7167,
+            0.9889
+          ]
+        }
+      }
+    },
+    "routes_private": {
+      "strong": 37,
+      "private_question": 42
+    },
+    "routes_group": {
+      "strong": 37,
+      "question+practice": 25,
+      "question_only": 17
+    },
+    "group_question_practice": {
+      "n": 25,
+      "practice_tokens": {
+        "练": 14,
+        "功": 5,
+        "神": 1,
+        "势": 13,
+        "拳": 5,
+        "气": 3
+      },
+      "robust_only_vocab": [
+        "拳",
+        "桩",
+        "练"
+      ],
+      "weak_only_n": 10
+    }
+  },
+  "negatives": {
+    "by_category": {
+      "social": {
+        "n": 12,
+        "private": {
+          "n": 12,
+          "pass": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.2425
+          ]
+        },
+        "group": {
+          "n": 12,
+          "pass": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.2425
+          ]
+        }
+      },
+      "project": {
+        "n": 10,
+        "private": {
+          "n": 10,
+          "pass": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.2775
+          ]
+        },
+        "group": {
+          "n": 10,
+          "pass": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.2775
+          ]
+        }
+      },
+      "chatter": {
+        "n": 14,
+        "private": {
+          "n": 14,
+          "pass": 10,
+          "rate": 0.7143,
+          "ci95": [
+            0.4535,
+            0.8828
+          ]
+        },
+        "group": {
+          "n": 14,
+          "pass": 2,
+          "rate": 0.1429,
+          "ci95": [
+            0.0401,
+            0.3994
+          ]
+        }
+      },
+      "checkin": {
+        "n": 6,
+        "private": {
+          "n": 6,
+          "pass": 2,
+          "rate": 0.3333,
+          "ci95": [
+            0.0968,
+            0.7
+          ]
+        },
+        "group": {
+          "n": 6,
+          "pass": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.3903
+          ]
+        }
+      }
+    },
+    "all": {
+      "n": 42,
+      "private": {
+        "n": 42,
+        "pass": 12,
+        "rate": 0.2857,
+        "ci95": [
+          0.1717,
+          0.4357
+        ]
+      },
+      "group": {
+        "n": 42,
+        "pass": 2,
+        "rate": 0.0476,
+        "ci95": [
+          0.0132,
+          0.1579
+        ]
+      }
+    },
+    "triggered_with_reference": {
+      "private": {
+        "triggered": 12,
+        "with_reference": 11
+      },
+      "group": {
+        "triggered": 2,
+        "with_reference": 1
+      }
+    }
+  },
+  "probes": [
+    {
+      "tag": "中文数字写法",
+      "gate_private": true,
+      "gate_group": true,
+      "route_private": "strong",
+      "route_group": "strong"
+    },
+    {
+      "tag": "OCR同音字 首→手",
+      "gate_private": true,
+      "gate_group": true,
+      "route_private": "strong",
+      "route_group": "strong"
+    },
+    {
+      "tag": "口语改写",
+      "gate_private": true,
+      "gate_group": true,
+      "route_private": "private_question",
+      "route_group": "question+practice"
+    },
+    {
+      "tag": "专名",
+      "gate_private": true,
+      "gate_group": true,
+      "route_private": "private_question",
+      "route_group": "question+practice"
+    },
+    {
+      "tag": "原句口诀（门控可能拦截）",
+      "gate_private": false,
+      "gate_group": false,
+      "route_private": "none",
+      "route_group": "practice_only"
+    }
+  ],
+  "latency_us": {
+    "median": 2.04,
+    "mean": 2.14,
+    "p95": 3.67,
+    "n_samples": 31600
+  },
+  "latency_ms": {
+    "median": 0.002,
+    "p95": 0.0037
+  },
+  "e2e_tfidf_current": {
+    "no_gate_all": {
+      "n": 79,
+      "recall@1": 0.4684,
+      "recall@3": 0.6456,
+      "recall@5": 0.7089,
+      "mrr@10": 0.5743,
+      "hits@1": 37,
+      "hits@3": 51,
+      "hits@5": 56
+    },
+    "private_end_to_end": {
+      "n": 79,
+      "recall@1": 0.4684,
+      "recall@3": 0.6456,
+      "recall@5": 0.7089,
+      "mrr@10": 0.5743,
+      "hits@1": 37,
+      "hits@3": 51,
+      "hits@5": 56
+    },
+    "group_end_to_end": {
+      "n": 79,
+      "recall@1": 0.3671,
+      "recall@3": 0.5063,
+      "recall@5": 0.557,
+      "mrr@10": 0.4535,
+      "hits@1": 29,
+      "hits@3": 40,
+      "hits@5": 44
+    },
+    "group_passed_only": {
+      "n": 62,
+      "recall@1": 0.4677,
+      "recall@3": 0.6452,
+      "recall@5": 0.7097,
+      "mrr@10": 0.5779,
+      "hits@1": 29,
+      "hits@3": 40,
+      "hits@5": 44
+    },
+    "group_blocked_only": {
+      "n": 17,
+      "recall@1": 0.4706,
+      "recall@3": 0.6471,
+      "recall@5": 0.7059,
+      "mrr@10": 0.5613,
+      "hits@1": 8,
+      "hits@3": 11,
+      "hits@5": 12
+    }
+  },
+  "sensitivity_group_practice_strict": {
+    "note": "假设把群聊 PRACTICE_RE 收紧为 练|拳|桩（代码未改，仅按命中词复算）",
+    "group_positive_pass": 52,
+    "group_positive_rate": 0.6582,
+    "group_negative_pass": 0
+  }
+}
