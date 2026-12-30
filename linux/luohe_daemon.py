@@ -32,6 +32,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 import linux_cu as cu          # noqa: E402
 import linux_send              # noqa: E402
+import luohe_trace as trace    # noqa: E402
 try:
     import luohe_rag           # noqa: E402  （梅花拳典籍 RAG，懒加载，缺失不影响启动）
 except Exception:              # noqa: BLE001
@@ -293,23 +294,46 @@ def strip_emoji_placeholders(s):
     return re.sub(r"\[[^\]]{1,10}\]", "", s or "").strip()
 
 
-def should_reply(content, group=None):
+def should_reply(content, group=None, trace_id=None, msg_index=None, sender=None):
+    reason = ""
+    match = ""
+    ok = False
     if group is not None and not group_reply_enabled(group):
-        return False
-    plain = strip_emoji_placeholders(content)
-    if not plain:
-        return False
-    if MENTION_RE.search(plain):
-        return True
-    if group == KUAKUA_GROUP:
-        # 75 人大群：只接点名和练拳/夸夸相关，别人的普通提问不抢答
-        return bool(KUAKUA_PRACTICE_RE.search(plain))
-    if QUESTION_RE.search(plain):
-        return True
-    return False
+        reason = "group_disabled"
+    else:
+        plain = strip_emoji_placeholders(content)
+        if not plain:
+            reason = "empty"
+        else:
+            m = MENTION_RE.search(plain)
+            if m:
+                ok = True
+                reason = "mention"
+                match = m.group(0)
+            elif group == KUAKUA_GROUP:
+                # 75 人大群：只接点名和练拳/夸夸相关，别人的普通提问不抢答
+                m = KUAKUA_PRACTICE_RE.search(plain)
+                if m:
+                    ok = True
+                    reason = "kuakua_practice"
+                    match = m.group(0)
+                else:
+                    reason = "no_trigger"
+            else:
+                m = QUESTION_RE.search(plain)
+                if m:
+                    ok = True
+                    reason = "question"
+                    match = m.group(0)
+                else:
+                    reason = "no_trigger"
+    if trace_id:
+        trace.emit(trace_id, "should_reply", ok=ok, reason=reason, group=group,
+                   match=match or None, msg_index=msg_index, sender=sender, text=content)
+    return ok
 
 
-def make_prompt(sender, content, is_private=False, group=None):
+def make_prompt(sender, content, is_private=False, group=None, trace_id=None):
     group = group or FOCUS_GROUP
     msg = strip_emoji_placeholders(content) or (content or "").strip()
     hist = build_context(is_private=is_private, sender=sender, group=group)
@@ -318,47 +342,77 @@ def make_prompt(sender, content, is_private=False, group=None):
         ref = ""
         if luohe_rag is not None:
             try:
-                ref = luohe_rag.reference_for(content, private=True)
+                ref = luohe_rag.reference_for(content, private=True, trace_id=trace_id)
             except Exception:  # noqa: BLE001
                 ref = ""
         if ref:
             base += "\n\n【梅花拳典籍检索参考（相关才用，无关忽略；用到时先逐字引用原文原句再解释，末尾标出处，书名照抄来源）】\n" + ref
-        return (LLM_SYSTEM_PRIVATE + "\n\n【长期记忆与最近私聊】\n" + base
-                + ("\n\n【%s刚发来】\n" % PRIVATE_FOCUS) + msg
-                + ("\n\n请输出你要回复给%s的那一条消息：" % PRIVATE_FOCUS))
+        prompt = (LLM_SYSTEM_PRIVATE + "\n\n【长期记忆与最近私聊】\n" + base
+                  + ("\n\n【%s刚发来】\n" % PRIVATE_FOCUS) + msg
+                  + ("\n\n请输出你要回复给%s的那一条消息：" % PRIVATE_FOCUS))
+        if trace_id:
+            trace.emit(trace_id, "prompt", kind="private", prompt_chars=len(prompt),
+                       history_chars=len(hist or ""), msg_chars=len(msg),
+                       ref_chars=len(ref or ""), has_ref=bool(ref))
+        return prompt
     if group == KUAKUA_GROUP:
         base = hist or "(暂无)"
         ref = ""
         if luohe_rag is not None:
             try:
-                ref = luohe_rag.reference_for(content)
+                ref = luohe_rag.reference_for(content, trace_id=trace_id)
             except Exception:  # noqa: BLE001
                 ref = ""
         if ref:
             base += "\n\n【梅花拳典籍检索参考（相关才用，无关忽略；用到时先逐字引用原文原句再解释，末尾标出处，书名照抄来源）】\n" + ref
-        return (LLM_SYSTEM_KUAKUA + "\n\n【本群信息与最近群聊】\n" + base
-                + "\n\n【最新一条】\n" + (sender or "群友") + ": " + msg
-                + "\n\n请输出你要发到群里的回复：")
-    return (LLM_SYSTEM + "\n\n【长期记忆与最近群聊】\n" + (hist or "(暂无)")
-            + "\n\n【最新一条】\n" + (sender or "群友") + ": " + msg
-            + "\n\n请输出你要发到群里的回复：")
+        prompt = (LLM_SYSTEM_KUAKUA + "\n\n【本群信息与最近群聊】\n" + base
+                  + "\n\n【最新一条】\n" + (sender or "群友") + ": " + msg
+                  + "\n\n请输出你要发到群里的回复：")
+        if trace_id:
+            trace.emit(trace_id, "prompt", kind="kuakua", prompt_chars=len(prompt),
+                       history_chars=len(hist or ""), msg_chars=len(msg),
+                       ref_chars=len(ref or ""), has_ref=bool(ref))
+        return prompt
+    prompt = (LLM_SYSTEM + "\n\n【长期记忆与最近群聊】\n" + (hist or "(暂无)")
+              + "\n\n【最新一条】\n" + (sender or "群友") + ": " + msg
+              + "\n\n请输出你要发到群里的回复：")
+    if trace_id:
+        trace.emit(trace_id, "prompt", kind="group", prompt_chars=len(prompt),
+                   history_chars=len(hist or ""), msg_chars=len(msg),
+                   ref_chars=0, has_ref=False)
+    return prompt
 
 
-def mcode_exec(prompt, timeout=150, effort=None):
+def mcode_exec(prompt, timeout=150, effort=None, trace_id=None):
     """调云端 mcode exec 无头执行，返回最终文本（失败返回空串）。"""
+    eff = effort or MCODE_EFFORT
     cmd = [MCODE_BIN, "exec", "--output-format", "json", "--timeout", MCODE_TIMEOUT,
-           "--model", MCODE_MODEL, "--effort", (effort or MCODE_EFFORT),
+           "--model", MCODE_MODEL, "--effort", eff,
            "--permission", "off", "--cwd", BASE_DIR, "--input", "-"]
     env = dict(os.environ)
     env["PATH"] = os.path.dirname(MCODE_BIN) + ":" + env.get("PATH", "")
+    t0 = time.time()
+
+    def _trace(status, out="", error=None, returncode=None, remote_status=None):
+        if not trace_id:
+            return
+        trace.emit(trace_id, "mcode", status=status,
+                   ms=round((time.time() - t0) * 1000, 1), effort=eff,
+                   model=MCODE_MODEL, timeout=timeout,
+                   output_chars=len(out or ""), returncode=returncode,
+                   remote_status=remote_status,
+                   error=(str(error)[:200] if error else None))
+
     try:
         p = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
                            timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         log("mcode exec timeout")
+        _trace("timeout", error="TimeoutExpired")
         return ""
     except Exception as e:  # noqa: BLE001
         log("mcode exec error: %r" % (e,))
+        _trace("error", error=repr(e))
         return ""
     out = (p.stdout or "").strip()
     for line in reversed(out.splitlines()):
@@ -368,10 +422,16 @@ def mcode_exec(prompt, timeout=150, effort=None):
             continue
         if d.get("type") == "exec.result":
             if d.get("status") == "succeeded":
-                return (d.get("output") or "").strip()
+                result = (d.get("output") or "").strip()
+                _trace("ok", out=result, returncode=p.returncode,
+                       remote_status=d.get("status"))
+                return result
             log("mcode exec status=%s error=%s" % (d.get("status"), str(d.get("error"))[:200]))
+            _trace("bad_status", error=d.get("error"), returncode=p.returncode,
+                   remote_status=d.get("status"))
             return ""
     log("mcode exec unexpected output: %s" % out[:200])
+    _trace("unexpected_output", out=out, returncode=p.returncode)
     return ""
 
 
@@ -445,16 +505,26 @@ def pick_effort(content, group=None):
     return MCODE_EFFORT
 
 
-def make_reply(sender, content, is_private=False, effort=None, group=None):
-    prompt = make_prompt(sender, content, is_private=is_private, group=group)
-    text = clean_reply(mcode_exec(prompt, effort=effort))
+def make_reply(sender, content, is_private=False, effort=None, group=None, trace_id=None):
+    prompt = make_prompt(sender, content, is_private=is_private, group=group, trace_id=trace_id)
+    model_out = mcode_exec(prompt, effort=effort, trace_id=trace_id)
+    text = clean_reply(model_out)
+    fallback = False
     if not text:
         text = "这个我先记下，确认清楚再回你～"
+        fallback = True
+    prefixed = False
     if is_private:
-        return re.sub(r"^@\S+\s*", "", text)
-    prefix = ("@%s " % sender) if sender else ""
-    if prefix and not text.startswith("@"):
-        text = prefix + text
+        text = re.sub(r"^@\S+\s*", "", text)
+    else:
+        prefix = ("@%s " % sender) if sender else ""
+        if prefix and not text.startswith("@"):
+            text = prefix + text
+            prefixed = True
+    if trace_id:
+        trace.emit(trace_id, "reply", fallback=fallback, chars=len(text),
+                   model_chars=len(model_out or ""), is_private=bool(is_private),
+                   prefixed=prefixed)
     return text
 
 
@@ -590,10 +660,15 @@ def handle_notification(notif, seen):
         sender, content = PRIVATE_FOCUS, parse_private_text(title, raw_text)
     else:
         sender, content = parse_group_text(raw_text)
+    t_start = time.time()
+    tid = trace.new_trace_id()
+    chat_type = "private" if is_private else "group"
+    trace.emit(tid, "recv", source="dbus", chat_type=chat_type, conversation=title,
+               messages=[{"sender": sender, "text": content}], raw_text=raw_text)
     rec = {
         "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "title": title,
-        "chat_type": "private" if is_private else "group",
+        "chat_type": chat_type,
         "sender": sender,
         "text": raw_text,
         "replied": False,
@@ -603,15 +678,31 @@ def handle_notification(notif, seen):
     if not content:
         rec["note"] = "未回复：内容为空/无法识别发送人"
         log("MSG %s | %s => %s" % (title, raw_text, rec["note"]))
+        trace.emit(tid, "final", replied=False, reason="empty_content", reply="",
+                   ms=round((time.time() - t_start) * 1000, 1))
         record(rec)
         return
-    if is_group and not should_reply(content, group=group):
+    allowed = True
+    if is_group:
+        allowed = should_reply(content, group=group, trace_id=tid,
+                               msg_index=0, sender=sender)
+    else:
+        trace.emit(tid, "should_reply", ok=True, reason="private", group=None,
+                   match=None, msg_index=0, sender=sender, text=content)
+    if not allowed:
         rec["note"] = "未回复：未触发本群回复规则，仅记录"
         log("MSG %s | %s => %s" % (title, raw_text, rec["note"]))
+        trace.emit(tid, "final", replied=False, reason="not_triggered", reply="",
+                   ms=round((time.time() - t_start) * 1000, 1))
         record(rec)
         return
-    reply = make_reply(sender, content, is_private=is_private, group=group)
+    trace.emit(tid, "path", path="mcode", merged=content, batch=1, unique=1)
+    reply = make_reply(sender, content, is_private=is_private, group=group, trace_id=tid)
+    t_send = time.time()
     ok, detail = linux_send.send_text(title, reply)
+    trace.emit(tid, "send", ok=bool(ok),
+               ms=round((time.time() - t_send) * 1000, 1),
+               chars=len(reply or ""), detail=detail, method="linux_send")
     if ok:
         rec["replied"] = True
         rec["reply"] = reply
@@ -619,6 +710,8 @@ def handle_notification(notif, seen):
     else:
         rec["note"] = "待回复（发送失败）：" + detail
         log("MSG %s | %s => 发送失败(%s)，回复是: %s" % (title, raw_text, detail, reply))
+    trace.emit(tid, "final", replied=bool(ok), reason="" if ok else "send_failed",
+               reply=reply, ms=round((time.time() - t_start) * 1000, 1))
     record(rec)
 
 

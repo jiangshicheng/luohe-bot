@@ -12,6 +12,7 @@
 - **多群人格 + 触发门控**：项目群提问/点名才回；夸夸群只接点名与练拳/夸夸相关，普通提问不抢答；私聊直接回。
 - **长期记忆**：`messages.jsonl` 积累对话，后台定时抽取项目卡 / 群档案 / 群成员画像（`luohe_memory.py`），写入 `memory/`。
 - **本地知识库 RAG**：`luohe_rag.py` 对自建《中国梅花桩》系列语料做 TF-IDF 检索 + 未登录词子串回退 + 字符覆盖率重排；命中后把带出处（书名·章·节·片段号·语料行号）的原文块注入提示词，要求先逐字引用原文再解释并标出处，答不上来就老实说「这个我先记下」。
+- **链路追踪**：每条新消息帧 / 通知分配 `trace_id`，把 `recv → should_reply → path → gate → retrieve → reference → prompt → mcode → reply → send → final` 各阶段事件写入 `traces.jsonl`，用于复盘和门控标定。详见 [docs/tracing.md](docs/tracing.md)。
 - **省电省额度**：短消息/夸夸群用低 effort，项目事务用高 effort；慢思考前先判要不要查书。
 
 ## 架构
@@ -53,12 +54,14 @@ luohe-bot/
 ├── docs/
 │   ├── retrieval-benchmark.md  # 检索方案评测报告
 │   ├── gate-eval.md            # 查书门控触发率评测报告
+│   ├── tracing.md              # 链路追踪（traces.jsonl）字段与用法
 │   └── benchmark/              # 评测结果 JSON
 └── linux/
     ├── luohe_watch.py    # 视觉值守主循环：OCR → 去重 → 触发 → 回复 → 发送
     ├── luohe_daemon.py   # 角色/提示词/触发规则/mcode 调用；也含 D-Bus 通知版值守
     ├── luohe_memory.py   # 记忆抽取 + 群成员画像
     ├── luohe_rag.py      # 知识库触发门控 + 检索 + 带出处参考块
+    ├── luohe_trace.py    # 链路追踪：trace_id + JSONL 阶段事件
     ├── kb_search.py      # TF-IDF 知识库检索（KnowledgeBase）
     ├── linux_cu.py       # X11 操控层：scrot + tesseract + xdotool + xclip + wmctrl
     ├── linux_send.py     # 打开指定会话并发送文本
@@ -106,6 +109,8 @@ python3 luohe_daemon.py --reply 联系人 "测试"  # 离线看模型会回什�
 | `MCODE_EFFORT` | 默认思考力度 | `max` |
 | `LUOHE_DISPLAY` | X11 DISPLAY | `:1` |
 | `LUOHE_XAUTHORITY` | XAUTHORITY 路径 | `$HOME/.Xauthority` |
+| `LUOHE_TRACE` | 链路追踪开关（`0` 关闭） | 开启 |
+| `LUOHE_TRACE_FILE` | 链路追踪输出文件 | `linux/traces.jsonl` |
 
 > 群名/联系人会与 OCR 读到的会话标题做包含匹配（容忍标点差异）。如果会话名不同，请在 `.env` / 环境变量里设置。
 
@@ -137,7 +142,7 @@ python3 luohe_daemon.py --reply 联系人 "测试"  # 离线看模型会回什�
 
 ## 安全与隐私
 
-- 仓库 `.gitignore` 已排除 `memory/`、`messages.jsonl`、`group_raw.jsonl`、`*.log`、状态文件、`work/`、知识库数据与 `.env`。
+- 仓库 `.gitignore` 已排除 `memory/`、`messages.jsonl`、`group_raw.jsonl`、`traces.jsonl`、`traces*.jsonl`、`*.log`、状态文件、`work/`、知识库数据与 `.env`。
 - 请勿提交 token、Cookie、聊天记录、群友资料。
 - 自动化操作个人微信存在账号风控风险，建议小号测试、谨慎使用；本项目仅供学习交流，使用后果自负。
 

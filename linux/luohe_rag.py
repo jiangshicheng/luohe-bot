@@ -8,10 +8,13 @@
 import os
 import re
 import sys
+import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+
+import luohe_trace as trace  # noqa: E402
 
 KB_DIR = os.path.join(BASE_DIR, "knowledge", "梅花桩文武大法")
 
@@ -90,24 +93,78 @@ def _query_for_search(text):
     return t or _clean_query(text)
 
 
-def should_retrieve(text, private=False):
+def gate_decision(text, private=False):
+    """门控判定与归因：返回 (retrieve, detail)。
+
+    detail["route"] 与门控评测脚本（rag_eval/gate_eval.py: route_of）同名：
+      empty / social / strong / project / private_question / lookup / none /
+      question+practice / question_only / practice_only
+    """
+    detail = {"private": bool(private), "route": "empty"}
     t = _clean_query(text)
     if not t:
-        return False
+        return False, detail
+    detail["query_clean"] = t
+    matches = {}
     if SOCIAL_RE.match(t):
-        return False
-    if STRONG_RE.search(t):
-        return True
-    if not private:
-        if QUESTION_RE.search(t) and PRACTICE_RE.search(t):
-            return True
-        return False
-    # 私聊：知识类提问 / 明确查书请求都检索；视频项目事务不查
-    if PROJECT_RE.search(t) and not LOOKUP_RE.search(t):
-        return False
-    if PRIVATE_Q_RE.search(t) or LOOKUP_RE.search(t):
-        return True
-    return False
+        detail["route"] = "social"
+        return False, detail
+    m = STRONG_RE.search(t)
+    if m:
+        detail["route"] = "strong"
+        matches["strong"] = m.group(0)
+        detail["matches"] = matches
+        return True, detail
+    if private:
+        # 私聊：知识类提问 / 明确查书请求都检索；视频项目事务不查
+        pm = PROJECT_RE.search(t)
+        lm = LOOKUP_RE.search(t)
+        if pm and not lm:
+            detail["route"] = "project"
+            matches["project"] = pm.group(0)
+            detail["matches"] = matches
+            return False, detail
+        qm = PRIVATE_Q_RE.search(t)
+        if qm:
+            detail["route"] = "private_question"
+            matches["private_question"] = qm.group(0)
+            if lm:
+                matches["lookup"] = lm.group(0)
+            detail["matches"] = matches
+            return True, detail
+        if lm:
+            detail["route"] = "lookup"
+            matches["lookup"] = lm.group(0)
+            detail["matches"] = matches
+            return True, detail
+        detail["route"] = "none"
+        return False, detail
+    qm = QUESTION_RE.search(t)
+    pm = PRACTICE_RE.search(t)
+    if qm:
+        matches["question"] = qm.group(0)
+    if pm:
+        matches["practice"] = pm.group(0)
+    if qm and pm:
+        detail["route"] = "question+practice"
+        detail["matches"] = matches
+        return True, detail
+    if qm:
+        detail["route"] = "question_only"
+    elif pm:
+        detail["route"] = "practice_only"
+    else:
+        detail["route"] = "none"
+    if matches:
+        detail["matches"] = matches
+    return False, detail
+
+
+def should_retrieve(text, private=False, trace_id=None):
+    ok, detail = gate_decision(text, private=private)
+    if trace_id:
+        trace.emit(trace_id, "gate", retrieve=ok, input=text, **detail)
+    return ok
 
 
 def _kb():
@@ -131,28 +188,47 @@ def _kb():
     return _KB
 
 
-def search(query, k=3, private=False):
-    if not should_retrieve(query, private=private):
+def search(query, k=3, private=False, trace_id=None):
+    if not should_retrieve(query, private=private, trace_id=trace_id):
+        trace.emit(trace_id, "retrieve", ran=False, k=k, private=bool(private), reason="gate")
         return []
     kb = _kb()
     if kb is None:
+        trace.emit(trace_id, "retrieve", ran=False, k=k, private=bool(private),
+                   error="kb_unavailable", kb_error=(_KB_ERR or "")[:200])
         return []
+    t0 = time.time()
+    q = ""
     try:
-        hits = kb.search(_query_for_search(query), k=k, snippet=True)
+        q = _query_for_search(query)
+        hits = kb.search(q, k=k, snippet=True)
     except Exception as e:  # noqa: BLE001
         try:
             import luohe_daemon as dm
             dm.log("rag search error: %r" % (e,))
         except Exception:
             pass
+        trace.emit(trace_id, "retrieve", ran=True, query=q, k=k, private=bool(private),
+                   ms=round((time.time() - t0) * 1000, 2), error=repr(e))
         return []
-    return [h for h in hits if (h.get("score") or 0) > 0]
+    out = [h for h in hits if (h.get("score") or 0) > 0]
+    trace.emit(
+        trace_id, "retrieve", ran=True, query=q, k=k, private=bool(private),
+        ms=round((time.time() - t0) * 1000, 2), hits=len(out),
+        top_score=(out[0].get("score") if out else None),
+        results=[{"id": h.get("id"), "score": h.get("score"), "book": h.get("book"),
+                  "chapter": h.get("chapter"), "section": h.get("section"),
+                  "chars": h.get("chars")} for h in out],
+    )
+    return out
 
 
-def reference_for(query, k=3, max_chars=520, private=False):
+def reference_for(query, k=3, max_chars=520, private=False, trace_id=None):
     """返回给 LLM 的检索参考文本；无命中/不该查时返回空串。"""
-    hits = search(query, k=k, private=private)
+    hits = search(query, k=k, private=private, trace_id=trace_id)
     if not hits:
+        trace.emit(trace_id, "reference", hits=0, chars=0, max_chars=max_chars,
+                   has_ref=False, ids=[])
         return ""
     lines = []
     for h in hits:
@@ -170,6 +246,7 @@ def reference_for(query, k=3, max_chars=520, private=False):
             text = text[:max_chars] + "…"
         lines.append("〔来源：%s〕%s" % (src, text))
     # 附上命中章节的全节目录（帮「有哪些/包含哪些」类问题把名录列全）
+    catalog_added = False
     try:
         kb = _kb()
         top = hits[0]
@@ -187,6 +264,11 @@ def reference_for(query, k=3, max_chars=520, private=False):
                     secs.append(s)
             if len(secs) >= 2:
                 lines.append("〔同章节目录：《%s》%s：%s〕" % (tbook, tchap, "；".join(secs)))
+                catalog_added = True
     except Exception:  # noqa: BLE001
         pass
-    return "\n".join(lines)
+    ref_text = "\n".join(lines)
+    trace.emit(trace_id, "reference", hits=len(hits), chars=len(ref_text),
+               max_chars=max_chars, has_ref=bool(ref_text),
+               has_catalog=catalog_added, ids=[h.get("id") for h in hits])
+    return ref_text

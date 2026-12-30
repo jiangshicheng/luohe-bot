@@ -31,6 +31,7 @@ import linux_cu as cu          # noqa: E402
 import linux_send              # noqa: E402
 import luohe_daemon as dm      # noqa: E402
 import luohe_memory as mm      # noqa: E402
+import luohe_trace as trace    # noqa: E402
 
 STATE_FILE = os.path.join(BASE_DIR, "watch_state.json")
 WORK = os.path.join(BASE_DIR, "work")
@@ -360,6 +361,9 @@ def try_handle(rows, state):
     save_state(state)
     if not extras:
         return "no_new", title, key
+    tid = trace.new_trace_id()
+    t_start = time.time()
+    chat_type = "private" if is_private else "group"
     log("NEW %s: %r" % (key, extras))
     if is_group and group == dm.FOCUS_GROUP:
         try:
@@ -369,15 +373,28 @@ def try_handle(rows, state):
         except Exception as e:  # noqa: BLE001
             log("group_raw error: %r" % (e,))
     new_units = units[-len(extras):] if extras else []
+    trace.emit(tid, "recv", source="watch", chat_type=chat_type, conversation=key,
+               title=title, count=len(new_units),
+               messages=[{"sender": u.get("sender") or (dm.PRIVATE_FOCUS if is_private else ""),
+                          "text": u["text"]} for u in new_units])
     todo = []
     deferred = []          # 未触发/未回复消息的记录，补在整批回复之后写，保持时间顺序
-    for u in new_units:
+    for idx, u in enumerate(new_units):
         content = u["text"]
         sender = u.get("sender") or (dm.PRIVATE_FOCUS if is_private else "")
         if _SYSTEM_MSG_RE.search(content):
+            trace.emit(tid, "should_reply", ok=False, reason="system", group=group,
+                       match=None, msg_index=idx, sender=sender, text=content)
             log("skip system msg: %s" % content[:60])
             continue
-        if is_group and not dm.should_reply(content, group=group):
+        if is_group:
+            allowed = dm.should_reply(content, group=group, trace_id=tid,
+                                      msg_index=idx, sender=sender)
+        else:
+            allowed = True
+            trace.emit(tid, "should_reply", ok=True, reason="private", group=None,
+                       match=None, msg_index=idx, sender=sender, text=content)
+        if not allowed:
             enabled = dm.group_reply_enabled(group)
             log("skip reply (%s): %s" % ("group reply disabled" if not enabled else "not triggered", content[:60]))
             if group == dm.KUAKUA_GROUP:
@@ -388,6 +405,9 @@ def try_handle(rows, state):
                                  "note": "未回复：群回复已关闭" if not enabled else "未回复：未触发夸夸群规则"})
             continue
         todo.append((sender, content))
+    if not todo:
+        trace.emit(tid, "final", replied=False, reason="no_todo", reply="",
+                   ms=round((time.time() - t_start) * 1000, 1))
     if todo:
         # 整批合并成一条回复：去重保序，内容最多取最近 3 条，合并后最多 140 字
         texts = []
@@ -412,14 +432,20 @@ def try_handle(rows, state):
                 reply = q
                 quick_used = True
                 log("QUICK %r -> %s" % (texts[0][:20], q))
-        if not reply:
+        if reply:
+            trace.emit(tid, "path", path="quick", merged=merged, batch=len(todo),
+                       unique=len(texts), effort=None)
+        else:
             eff = "low" if all(dm.pick_effort(t, group=group) == "low" for t in texts) else dm.MCODE_EFFORT
+            trace.emit(tid, "path", path="mcode", merged=merged, batch=len(todo),
+                       unique=len(texts), effort=eff)
             log("EFFORT %s <- %r" % (eff, merged[:40]))
             try:
                 reply = dm.make_reply(sender_target, merged, is_private=is_private,
-                                      effort=eff, group=group)
+                                      effort=eff, group=group, trace_id=tid)
             except Exception as ex:  # noqa: BLE001
                 log("make_reply error: %r" % (ex,))
+                trace.emit(tid, "error", where="make_reply", error=repr(ex))
                 reply = ""
         t_llm = time.time() - t1
         if len(todo) > 1:
@@ -430,6 +456,9 @@ def try_handle(rows, state):
         oks = send_replies([reply])
         t_send = time.time() - t2
         ok = bool(oks and oks[0])
+        trace.emit(tid, "send", ok=ok, ms=round(t_send * 1000, 1),
+                   chars=len(reply or ""), method="watch_ocr",
+                   detail=("" if ok else ("empty_reply" if not reply else "send_failed")))
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         for idx, (sender, content) in enumerate(todo):
             is_last = idx == len(todo) - 1
@@ -441,6 +470,10 @@ def try_handle(rows, state):
                     "note": "" if is_last else "并入同批回复"})
         log("REPLY -> %s | %s" % (key, reply))
         log("LLM+SEND %.1fs + %.1fs" % (t_llm, t_send))
+        trace.emit(tid, "final", replied=ok,
+                   reason="" if ok else ("empty_reply" if not reply else "send_failed"),
+                   reply=reply, quick=bool(quick_used),
+                   ms=round((time.time() - t_start) * 1000, 1))
     for rec in deferred:
         record(rec)
     return "handled", title, key
