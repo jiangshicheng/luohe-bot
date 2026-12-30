@@ -27,14 +27,15 @@ from concurrent.futures import ThreadPoolExecutor
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+DATA_DIR = os.environ.get("LUOHE_DATA_DIR") or BASE_DIR
 import linux_cu as cu          # noqa: E402
 import linux_send              # noqa: E402
 import luohe_daemon as dm      # noqa: E402
 import luohe_memory as mm      # noqa: E402
 import luohe_trace as trace    # noqa: E402
 
-STATE_FILE = os.path.join(BASE_DIR, "watch_state.json")
-WORK = os.path.join(BASE_DIR, "work")
+STATE_FILE = os.path.join(DATA_DIR, "watch_state.json")
+WORK = os.path.join(DATA_DIR, "work")
 SHOT = os.path.join(WORK, "shot.png")
 
 CROP_X, CROP_Y, CROP_X2, CROP_Y2 = 320, 25, 1600, 850
@@ -57,7 +58,7 @@ _ocr_engine = None
 def log(msg):
     line = "[%s] %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
     try:
-        with open(os.path.join(BASE_DIR, "watch.log"), "a", encoding="utf-8") as f:
+        with open(os.path.join(DATA_DIR, "watch.log"), "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
         pass

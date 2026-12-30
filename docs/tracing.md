@@ -8,7 +8,7 @@
 - 每个阶段调用 `luohe_trace.emit(trace_id, stage, **fields)` 追加一行 JSON；同一个 `trace_id` 的所有行按写入顺序构成完整链路。
 - 跨模块用**显式 `trace_id` 参数**传递：`watch → should_reply → make_reply → make_prompt → reference_for → search → should_retrieve`，以及 `mcode_exec`。不使用全局变量，后台记忆线程调用 `mcode_exec` 时没有 `trace_id`，不会串进对话 trace。
 - 写入失败静默忽略；`trace_id` 为空或 `LUOHE_TRACE=0` 时所有记录都是空操作，不改变原有业务逻辑与返回值。
-- 默认输出到脚本同目录 `traces.jsonl`（已加入 `.gitignore`），可用 `LUOHE_TRACE_FILE` 改路径。
+- 默认输出到数据目录（`LUOHE_DATA_DIR`，未设置时即脚本同目录）的 `traces.jsonl`（已加入 `.gitignore`），可用 `LUOHE_TRACE_FILE` 改路径。
 
 ## 阶段与字段
 
@@ -70,7 +70,7 @@ for tid, t in traces.items():
 | 变量 | 说明 | 默认 |
 | --- | --- | --- |
 | `LUOHE_TRACE` | 设为 `0` / `false` / `off` 关闭链路追踪 | 开启 |
-| `LUOHE_TRACE_FILE` | 追踪输出文件路径 | `linux/traces.jsonl` |
+| `LUOHE_TRACE_FILE` | 追踪输出文件路径 | `${LUOHE_DATA_DIR}/traces.jsonl` |
 | `LUOHE_TRACE_MAX_MB` | 单个追踪文件大小上限（MB），`<= 0` 不轮转 | `5` |
 | `LUOHE_TRACE_BACKUPS` | 轮转备份份数（`.1` … `.N`，至少 1） | `3` |
 

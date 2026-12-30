@@ -1,0 +1,51 @@
+services:
+  luohe:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: luohe-bot:local
+    container_name: luohe-bot
+    init: true
+    restart: unless-stopped
+    working_dir: /app
+    # 与宿主机共用主机名（UTS），X11 的 Xauthority cookie 会校验主机名，
+    # 容器用自己随机主机名时会报 Authorization required
+    uts: host
+    environment:
+      TZ: Asia/Shanghai
+      DISPLAY: ${LUOHE_DISPLAY:-:1}
+      LUOHE_DISPLAY: ${LUOHE_DISPLAY:-:1}
+      XAUTHORITY: /home/luohe/.Xauthority
+      LUOHE_XAUTHORITY: /home/luohe/.Xauthority
+      LUOHE_DATA_DIR: /data
+      MCODE_BIN: ${MCODE_BIN:-/home/luohe/.minimax-code/bin/mcode}
+      MCODE_MODEL: ${MCODE_MODEL:-minimax/DeepSeek-Flash}
+      MCODE_EFFORT: ${MCODE_EFFORT:-max}
+      LUOHE_PRIVATE_FOCUS: ${LUOHE_PRIVATE_FOCUS:-主人}
+      LUOHE_FOCUS_GROUP: ${LUOHE_FOCUS_GROUP:-项目群}
+      LUOHE_KUAKUA_GROUP: ${LUOHE_KUAKUA_GROUP:-夸夸群}
+      LUOHE_TRACE: ${LUOHE_TRACE:-1}
+      LUOHE_TRACE_FILE: ${LUOHE_TRACE_FILE:-}
+      LUOHE_TRACE_MAX_MB: ${LUOHE_TRACE_MAX_MB:-5}
+      LUOHE_TRACE_BACKUPS: ${LUOHE_TRACE_BACKUPS:-3}
+    volumes:
+      # 数据目录：脚本读写 knowledge/ memory/ messages/traces 等都在这里
+      - .:/data
+      # 宿主机 X11（Xtigervnc :1）与微信窗口：容器只当 X 客户端去操作
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - ${HOME}/.Xauthority:/home/luohe/.Xauthority:ro
+      # mcode CLI 与本机登录态（含模型授权 / 会话状态）
+      - ${HOME}/.minimax-code:/home/luohe/.minimax-code
+      - ${HOME}/.minimax:/home/luohe/.minimax
+    networks:
+      - luohe
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    stop_grace_period: 20s
+
+networks:
+  luohe:
+    driver: bridge

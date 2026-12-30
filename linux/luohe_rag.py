@@ -13,10 +13,11 @@ import time
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+DATA_DIR = os.environ.get("LUOHE_DATA_DIR") or BASE_DIR
 
 import luohe_trace as trace  # noqa: E402
 
-KB_DIR = os.path.join(BASE_DIR, "knowledge", "梅花桩文武大法")
+KB_DIR = os.path.join(DATA_DIR, "knowledge", "梅花桩文武大法")
 
 _KB = None
 _KB_FAILED = False

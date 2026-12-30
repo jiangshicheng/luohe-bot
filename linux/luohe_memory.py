@@ -15,7 +15,7 @@
   python3 luohe_memory.py --extract      # 手动跑一次记忆抽取
   python3 luohe_memory.py --profile      # 手动跑一次成员画像
   python3 luohe_memory.py --status       # 看状态
-环境变量 LUOHE_DIR 可覆盖数据目录（测试用）。
+环境变量 LUOHE_DATA_DIR 可覆盖数据目录（兼容旧名 LUOHE_DIR）。
 """
 import argparse
 import contextlib
@@ -30,20 +30,21 @@ import sys
 import threading
 import time
 
-BASE_DIR = os.environ.get("LUOHE_DIR") or os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+DATA_DIR = os.environ.get("LUOHE_DATA_DIR") or os.environ.get("LUOHE_DIR") or BASE_DIR
 
-MEMORY_DIR = os.path.join(BASE_DIR, "memory")
+MEMORY_DIR = os.path.join(DATA_DIR, "memory")
 PROJECT_MEMORY = os.path.join(MEMORY_DIR, "project.md")
 GROUP_MEMORY = os.path.join(MEMORY_DIR, "group_2027.md")
 MEMBERS_MEMORY = os.path.join(MEMORY_DIR, "members.md")
-MSG_FILE = os.path.join(BASE_DIR, "messages.jsonl")
-GROUP_RAW_FILE = os.path.join(BASE_DIR, "group_raw.jsonl")
+MSG_FILE = os.path.join(DATA_DIR, "messages.jsonl")
+GROUP_RAW_FILE = os.path.join(DATA_DIR, "group_raw.jsonl")
 EXTRACT_STATE_FILE = os.path.join(MEMORY_DIR, ".extract_state.json")
 PROFILE_STATE_FILE = os.path.join(MEMORY_DIR, ".profile_state.json")
 LOCK_FILE = os.path.join(MEMORY_DIR, ".memory.lock")
-OPS_LOG = os.path.join(BASE_DIR, "memory_ops.log")
+OPS_LOG = os.path.join(DATA_DIR, "memory_ops.log")
 
 EXTRACT_MSG_BATCH = 20          # 触发阈值：新消息条数
 EXTRACT_INTERVAL_SEC = 1800     # 触发阈值：30 分钟
@@ -746,7 +747,7 @@ def status():
     ex = _load_state(EXTRACT_STATE_FILE)
     vp = _load_state(PROFILE_STATE_FILE)
     info = {
-        "base_dir": BASE_DIR,
+        "base_dir": DATA_DIR,
         "messages_lines": _line_count(MSG_FILE),
         "group_raw_lines": _line_count(GROUP_RAW_FILE),
         "extract_state": ex,

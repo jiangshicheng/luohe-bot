@@ -25,8 +25,9 @@ import re
 
 import numpy as np
 
-KB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                      'knowledge', '梅花桩文武大法')
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("LUOHE_DATA_DIR") or _BASE_DIR
+KB_DIR = os.path.join(DATA_DIR, 'knowledge', '梅花桩文武大法')
 
 
 def tokenize(text):

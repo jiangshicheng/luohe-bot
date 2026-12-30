@@ -21,12 +21,13 @@ import sys
 import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-WORK = os.path.join(BASE_DIR, "work")
+DATA_DIR = os.environ.get("LUOHE_DATA_DIR") or BASE_DIR
+WORK = os.path.join(DATA_DIR, "work")
 SHOT = os.path.join(WORK, "shot.png")
 
 ENV = dict(os.environ)
 ENV["DISPLAY"] = os.environ.get("LUOHE_DISPLAY", ":1")
-ENV["XAUTHORITY"] = os.environ.get("LUOHE_XAUTHORITY", "/root/.Xauthority")
+ENV["XAUTHORITY"] = os.environ.get("LUOHE_XAUTHORITY") or os.path.expanduser("~/.Xauthority")
 
 WECHAT_TITLES = ("Weixin", "WeChat", "微信")
 

@@ -24,7 +24,8 @@ import threading
 import uuid
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_TRACE_FILE = os.path.join(BASE_DIR, "traces.jsonl")
+DATA_DIR = os.environ.get("LUOHE_DATA_DIR") or BASE_DIR
+DEFAULT_TRACE_FILE = os.path.join(DATA_DIR, "traces.jsonl")
 _lock = threading.Lock()
 
 _OFF_VALUES = ("0", "false", "False", "FALSE", "off", "OFF", "no", "NO")

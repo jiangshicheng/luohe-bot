@@ -1,8 +1,7 @@
 #!/bin/bash
+# 停止「洛河大王八」值守容器
 cd "$(dirname "$0")"
-for f in watch.pid daemon.pid; do
-  if [ -f "$f" ] && kill "$(cat $f)" 2>/dev/null; then echo "stopped pid $(cat $f)"; fi
-  rm -f "$f"
-done
-pkill -f 'dbus-monitor --session' 2>/dev/null
+if command -v docker >/dev/null 2>&1; then
+  docker compose down -t 15 2>/dev/null || true
+fi
 echo done

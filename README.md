@@ -2,14 +2,14 @@
 
 在 **Linux 桌面版微信**上「自己看、自己回」的群聊/私聊值守机器人：窗口 OCR + 通知双通道值守，带长期记忆、群成员画像、本地知识库 RAG（原文引用 + 出处），用 [MiniMax Code](https://github.com/MiniMax-AI) 的 `mcode exec` 当大脑。
 
-> 本项目来自一个真实运行的实例（梅花拳元旦视频项目助手「洛河大王八」，群友昵称「洛书」「大王」）。开源版已剔除所有个人数据与受版权保护的书籍语料，群名/联系人改为环境变量配置。
+> 本项目来自一个真实运行的实例：梅花拳知识查询助手「洛河大王八」（群友昵称「洛书」「大王」），手上有《中国梅花桩文武大法》《中国梅花桩成拳大法》《中国梅花桩训练大法》《中国梅花桩器械的练法》四本书的知识库。开源版已剔除所有个人数据与受版权保护的书籍语料，群名/联系人改为环境变量配置，书本语料需自行准备。
 
 ## 特性
 
 - **双通道值守**：D-Bus 通知监听 + 视觉轮询（`_NET_WM_STATE_DEMANDS_ATTENTION` → 截图 OCR），前台窗口不弹通知也能看到新消息。
 - **OCR 防抖与去重**：气泡合并、群聊按昵称列切块、引用块/系统卡片过滤、模糊 diff 去重，避免 OCR 抖动导致重复回复。
 - **批量合并回复**：一批新消息去重后合并成一次 LLM 调用、只发一条回复；寒暄/确认类问题走快捷规则，0.05s 返回。
-- **多群人格 + 触发门控**：项目群提问/点名才回；夸夸群只接点名与练拳/夸夸相关，普通提问不抢答；私聊直接回。
+- **梅花拳知识查询助手**：统一身份是专门查梅花拳典籍的助手「洛河大王八」，能介绍自己手上有哪四本书、各自讲什么；问身份/书单/能查什么走快速规则直回，不耗模型。项目群提问/点名才回；夸夸群只接点名与练拳/夸夸相关，普通提问不抢答；私聊直接回。
 - **长期记忆**：`messages.jsonl` 积累对话，后台定时抽取项目卡 / 群档案 / 群成员画像（`luohe_memory.py`），写入 `memory/`。
 - **本地知识库 RAG**：`luohe_rag.py` 对自建《中国梅花桩》系列语料做 TF-IDF 检索 + 未登录词子串回退 + 字符覆盖率重排；命中后把带出处（书名·章·节·片段号·语料行号）的原文块注入提示词，要求先逐字引用原文再解释并标出处，答不上来就老实说「这个我先记下」。
 - **链路追踪**：每条新消息帧 / 通知分配 `trace_id`，把 `recv → should_reply → path → gate → retrieve → reference → prompt → mcode → reply → send → final` 各阶段事件写入 `traces.jsonl`（超 5 MB 自动轮转 `.1/.2/.3` 备份），用于复盘和门控标定。详见 [docs/tracing.md](docs/tracing.md)。
@@ -65,14 +65,17 @@ luohe-bot/
     ├── kb_search.py      # TF-IDF 知识库检索（KnowledgeBase）
     ├── linux_cu.py       # X11 操控层：scrot + tesseract + xdotool + xclip + wmctrl
     ├── linux_send.py     # 打开指定会话并发送文本
-    ├── start.sh          # 启动（默认跑视觉值守）
-    └── stop.sh           # 停止
+    ├── Dockerfile        # 容器镜像：Python 3.12 + OCR/图像依赖 + X11 工具
+    ├── docker-compose.yml # 容器编排：独立网络、挂载 X11 / mcode / 数据目录
+    ├── .dockerignore
+    ├── start.sh          # 启动容器（docker compose up -d --build）
+    └── stop.sh           # 停止容器（docker compose down）
 ```
 
 ## 环境依赖
 
 - **系统**：带 X11 桌面环境的 Linux（在 Ubuntu + Xtigervnc `:1` 上实测），已安装并登录 Linux 版微信（实测 4.1.13，窗口最大化约 1600×873）。
-- **系统工具**：`scrot`、`tesseract`（含中文语言包）、`xdotool`、`xclip`、`wmctrl`、`dbus-monitor`（dbus 工具包）、Python 3.10+。
+- **系统工具**：`scrot`、`tesseract`（含中文语言包）、`xdotool`、`xclip`、`wmctrl`、`xprop`、`dbus-monitor`（dbus 工具包）、Python 3.10+；用容器部署时这些都在镜像里，宿主机只需要 Docker。
 - **Python 包**：`rapidocr_onnxruntime`（窗口 OCR）、`jieba`、`numpy`、`scipy`、`scikit-learn`（仅知识库 RAG 需要；缺失时 RAG 自动跳过）。
 - **大脑**：可无头运行的 `mcode` CLI（`mcode exec --output-format json`），默认路径 `~/.minimax-code/bin/mcode`，可用 `MCODE_BIN` 覆盖。
 
@@ -82,19 +85,47 @@ luohe-bot/
 git clone https://github.com/<you>/luohe-bot.git
 cd luohe-bot
 cp .env.example linux/.env       # 改成你的会话名、联系人、模型
-# 安装依赖（建议 venv）
-pip install rapidocr_onnxruntime jieba numpy scipy scikit-learn
 cd linux
-bash start.sh
-tail -f watch.log
+bash start.sh                    # 构建镜像并启动容器
+docker compose logs -f           # 看值守日志（等价于 tail -f watch.log）
 ```
 
-调试：
+不用容器、直接在宿主机跑（需先装好上面的系统工具和 Python 依赖）：
+
+```bash
+pip install rapidocr_onnxruntime jieba numpy scipy scikit-learn
+cd linux
+python3 -u luohe_watch.py
+```
+
+调试（容器里也能直接跑）：
 
 ```bash
 python3 luohe_watch.py --read              # 打印当前微信窗口 OCR 结果
 python3 luohe_watch.py --once              # 立即处理一帧
 python3 luohe_daemon.py --reply 联系人 "测试"  # 离线看模型会回什么（不操作微信）
+docker exec -it luohe-bot python3 luohe_watch.py --read   # 容器内查看 OCR
+```
+
+## 容器部署（隔离运行）
+
+`linux/Dockerfile` 把 Python 3.12、RapidOCR / OpenCV / onnxruntime、Tesseract 和 X11 小工具（`scrot` / `xdotool` / `xclip` / `wmctrl` / `xprop`）打进镜像，应用代码在镜像的 `/app`；`knowledge/`、`memory/`、`messages.jsonl`、`traces.jsonl` 等运行数据通过 `LUOHE_DATA_DIR=/data` 挂载宿主机目录，不打进镜像。
+
+容器只作为 X 客户端去操作宿主机 X11（Xtigervnc `:1`）里的微信窗口，微信与桌面登录态仍留在宿主机；容器使用独立的 bridge 网络、不发布任何端口，与宿主机上的其他服务 / 容器隔离。
+
+`docker-compose.yml` 的关键配置：
+- `.:/data`：数据目录（知识库、记忆、对话、日志、trace）
+- `/tmp/.X11-unix`、`${HOME}/.Xauthority`：访问宿主机 X11 与微信窗口
+- `${HOME}/.minimax-code`、`${HOME}/.minimax`：`mcode` CLI 与本机模型登录态
+- `uts: host`：容器主机名与宿主机一致，X11 cookie 的主机名校验才能通过（否则报 `Authorization required`）
+- 镜像里把 root 主目录的 `.minimax-code` / `.minimax` 软链到挂载点：`mcode` 的启动脚本里写死了安装前缀下的绝对路径
+
+启停：
+
+```bash
+cd linux
+bash start.sh     # 已在运行会提示 already running；否则 docker compose up -d --build
+bash stop.sh      # docker compose down
 ```
 
 ## 配置（`.env`）
@@ -110,7 +141,8 @@ python3 luohe_daemon.py --reply 联系人 "测试"  # 离线看模型会回什�
 | `LUOHE_DISPLAY` | X11 DISPLAY | `:1` |
 | `LUOHE_XAUTHORITY` | XAUTHORITY 路径 | `$HOME/.Xauthority` |
 | `LUOHE_TRACE` | 链路追踪开关（`0` 关闭） | 开启 |
-| `LUOHE_TRACE_FILE` | 链路追踪输出文件 | `linux/traces.jsonl` |
+| `LUOHE_DATA_DIR` | 数据目录（knowledge / memory / messages / traces 等）；容器里由 compose 设为 `/data` | 脚本所在目录 |
+| `LUOHE_TRACE_FILE` | 链路追踪输出文件 | `${LUOHE_DATA_DIR}/traces.jsonl` |
 | `LUOHE_TRACE_MAX_MB` | 单文件大小上限（MB，`0` 不轮转） | `5` |
 | `LUOHE_TRACE_BACKUPS` | 轮转备份份数（`.1`…`.N`） | `3` |
 

@@ -1,14 +1,19 @@
 #!/bin/bash
-# 启动「洛河大王八」值守（视觉值守 luohe_watch.py + mcode + linux_send）
+# 启动「洛河大王八」值守（Docker 容器，隔离运行）
 cd "$(dirname "$0")"
-if [ -f .env ]; then set -a; . ./.env; set +a; fi
-if [ -f watch.pid ] && kill -0 "$(cat watch.pid)" 2>/dev/null; then
-  echo "already running: pid $(cat watch.pid)"; exit 0
+if ! command -v docker >/dev/null 2>&1; then
+  echo "docker not found"; exit 1
 fi
-export PATH="$HOME/.minimax-code/bin:$PATH"
-export DISPLAY="${LUOHE_DISPLAY:-:1}"
-export XAUTHORITY="${LUOHE_XAUTHORITY:-$HOME/.Xauthority}"
-nohup python3 -u luohe_watch.py >/dev/null 2>>watch.err &
-echo $! > watch.pid
+if [ -n "$(docker compose ps --status running -q 2>/dev/null)" ]; then
+  echo "already running: $(docker compose ps --status running --format '{{.Name}}' 2>/dev/null | head -n 1)"
+  exit 0
+fi
+docker compose up -d --build
 sleep 1
-if kill -0 "$(cat watch.pid)" 2>/dev/null; then echo "started: $(cat watch.pid)"; else echo "start failed, see watch.log"; tail -20 watch.log; fi
+if [ -n "$(docker compose ps --status running -q 2>/dev/null)" ]; then
+  echo "started: $(docker compose ps --status running --format '{{.Name}}' 2>/dev/null | head -n 1)"
+else
+  echo "start failed, see: docker compose logs --tail=50"
+  docker compose logs --tail=20 2>/dev/null
+  exit 1
+fi
