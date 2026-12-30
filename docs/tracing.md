@@ -57,13 +57,23 @@ for tid, t in traces.items():
 {"ts": "2026-01-01 12:00:00.123", "trace_id": "20260101-120000-ab12cd34", "stage": "gate", "retrieve": true, "input": "<消息文本>", "private": false, "route": "strong", "query_clean": "<清洗后文本>", "matches": {"strong": "<命中词>"}}
 ```
 
+## 滚动管理
+
+- 与日志轮转类似，按**文件大小**滚动：`emit` 写每条事件前检查当前 `traces.jsonl` 大小，若「当前大小 + 待写行」超过 `LUOHE_TRACE_MAX_MB`（默认 5 MB），就把旧文件轮转：`traces.jsonl` → `traces.jsonl.1`，原 `.1` → `.2`，依此类推；超过 `LUOHE_TRACE_BACKUPS`（默认 3）份的最旧备份被覆盖。
+- 默认磁盘上限约 `(3 + 1) × 5 MB = 20 MB`；每条完整 trace 约 4 KB，1000 条约 4 MB。
+- 轮转在写文件的同一把线程锁内用 `os.replace` 原子改名完成；轮转失败不影响正常追加，写入失败仍静默忽略。
+- `read_traces()` 会按「最旧备份 → 当前文件」的顺序把 `traces.jsonl.N … traces.jsonl.1` 和 `traces.jsonl` 一起读，并仍按 `trace_id` 聚合；正好跨轮转边界被拆开的 trace 也能拼回。
+- `LUOHE_TRACE_MAX_MB=0` 可关闭轮转（文件无限增长）；`LUOHE_TRACE_BACKUPS` 最小为 1；手动清理时直接删旧的 `traces.jsonl*` 即可。
+
 ## 环境变量与隐私
 
 | 变量 | 说明 | 默认 |
 | --- | --- | --- |
 | `LUOHE_TRACE` | 设为 `0` / `false` / `off` 关闭链路追踪 | 开启 |
 | `LUOHE_TRACE_FILE` | 追踪输出文件路径 | `linux/traces.jsonl` |
+| `LUOHE_TRACE_MAX_MB` | 单个追踪文件大小上限（MB），`<= 0` 不轮转 | `5` |
+| `LUOHE_TRACE_BACKUPS` | 轮转备份份数（`.1` … `.N`，至少 1） | `3` |
 
-- `traces.jsonl` 包含原始消息文本、检索命中的片段 ID / 章节和回复文本，只保存在本机，不要提交；`.gitignore` 已排除 `traces.jsonl` 和 `traces*.jsonl`。
+- `traces.jsonl` 及其轮转备份包含原始消息文本、检索命中的片段 ID / 章节和回复文本，只保存在本机，不要提交；`.gitignore` 已排除 `traces*.jsonl*`（含 `traces.jsonl.1` 等备份）。
 - 对外发布只放聚合统计，不放原始聊天记录；需要分析时拉回本地 `rag_eval/` 做离线统计。
 - 埋点不改变门控 / 检索 / 回复的返回值（重跑门控评测除耗时统计外结果一致）。
