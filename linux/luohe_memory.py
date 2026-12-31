@@ -311,7 +311,7 @@ def _title_matches(title, cfg):
         return True
     if not cfg.get("focus"):
         for a in cfg.get("aliases") or []:
-            if a and t == a:
+            if a and (t == a or (len(a) >= 4 and a in t)):
                 return True
     return False
 
@@ -418,14 +418,15 @@ def other_groups_context(cap=OTHER_GROUPS_CTX_CAP):
 
 
 def _relevant_messages(group=None, cfg=None):
-    """按群取相关消息：焦点群沿用「私聊 + 焦点群」旧语义；其他群只取本群消息。"""
+    """按群取相关消息：只有旧的 legacy 焦点群沿用「私聊 + 焦点群」；其他群（含迁移后的新焦点群）只取本群消息。"""
     cfg = cfg or _resolve_group_cfg(group)
     if not cfg:
         return []
     out = []
+    include_private = bool(cfg.get("focus") and cfg.get("legacy"))
     for r in _read_jsonl(MSG_FILE):
         if r.get("chat_type") == "private":
-            if cfg.get("focus"):
+            if include_private:
                 out.append(r)
             continue
         if _title_matches(r.get("title"), cfg):
