@@ -42,6 +42,13 @@ _DEFAULT_WORD = {
     "父亲": "父亲", "母亲": "母亲", "祖父": "祖父", "孙": "孙", "作传": "作传",
 }
 
+# 常见姓氏：裸称谓紧跟姓氏（如「冯老师」「王师傅」）时不启用默认映射，标 unresolved
+_COMMON_SURNAMES = set(
+    "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾萧田董袁潘于蒋蔡余杜叶"
+    "程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛"
+    "郝龚邵万钱严覃武戴莫孔向汤"
+)
+
 _STOP_RE = re.compile(
     "(是谁|什么|怎么样|怎么|怎样|请问|一下|介绍|讲讲|说说|关于|哪个|哪些|哪一年|"
     "在哪里|哪里|哪儿|多少年|多少岁|多少|几个|几位|几次|多久|多长时间|什么时候|"
@@ -261,7 +268,7 @@ class BioGraph:
                 prev = q[i - 1] if i > 0 else ""
                 for k in range(i, j):
                     taken[k] = True
-                if prev == "的" or has_specific:
+                if prev == "的" or prev in _COMMON_SURNAMES or has_specific:
                     unresolved.append(al)
                 else:
                     default_titles.append({"alias": al, "target": a["target"]})
@@ -429,14 +436,14 @@ class BioGraph:
             out["ms"] = round((time.time() - t0) * 1000, 2)
             return out
 
-        # 4) 兜底：少量高置信关系边
+        # 4) 兜底：只取非事件关系边（避免只因名字撞上就被塞入无关传记事件块）
         fb = []
         for idx in incident:
             e = self.edges[idx]
+            if e.get("r") == EVENT_REL:
+                continue
             base = 1.0 if e.get("conf") == "high" else 0.2
-            if e.get("r") != EVENT_REL:
-                base += 0.5
-            fb.append({"idx": idx, "score": base})
+            fb.append({"idx": idx, "score": base + 0.5})
         sort_items(fb)
         out["intent"] = "general"
         self._fill(out, fb[:3])
