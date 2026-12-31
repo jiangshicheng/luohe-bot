@@ -420,8 +420,8 @@ def _build_graph_reference(kb, hits, gr, max_chars):
             return ""
         return BIO_CLUE_HEADER + "\n" + "\n".join(lines)
 
-    clue_est = build_clue(None)
-    reserved = len(map_line) + (1 if map_line else 0) + len(clue_est) + (1 if clue_est else 0)
+    # 线索区固定按上限（200 字）预留，保证原文块 ≤ BIO_TOTAL_CHARS - 200（即 ≤1800 字）
+    reserved = len(map_line) + (1 if map_line else 0) + BIO_CLUE_MAX_CHARS + 1
     remaining = max(0, BIO_TOTAL_CHARS - reserved)
     chunk_lines = []
     selected_ids = []
