@@ -73,6 +73,29 @@ HISTORY_MAX_CHARS = 900             # 历史摘要正文字符上限
 RECENT_KEEP_MIN_PROJECT = 12        # 超上限时至少保留最近 N 条原文 bullet
 RECENT_KEEP_MIN_GROUP = 10
 SIZE_RESERVE = 200                  # 给下次抽取前的新 bullet 留的余量
+GROUPS_REGISTRY_FILE = os.path.join(MEMORY_DIR, "groups.json")
+OTHER_GROUPS_CTX_CAP = 2500
+PROFILE_HISTORY_LIMIT = 40
+BOT_SENDER_NAMES = {"洛河大王八", "洛书", "河图"}
+
+
+# ---------- 多群配置与路径（焦点群沿用旧文件，其他群按 slug 独立） ----------
+
+def _slugify(s):
+    s = re.sub(r"[^\w\u4e00-\u9fff-]+", "", s or "")
+    s = s.strip("-_")
+    return s[:24] or "group"
+
+
+def _load_registry():
+    reg = _load_state(GROUPS_REGISTRY_FILE)
+    if not isinstance(reg, dict):
+        reg = {}
+    if not isinstance(reg.get("groups"), dict):
+        reg["groups"] = {}
+    return reg
+
+
 
 _mcode = None                   # 测试注入：callable(prompt) -> str
 _tick_lock = threading.Lock()
@@ -144,16 +167,287 @@ def _line_count(path):
         return 0
 
 
-def _relevant_messages():
-    """只取项目相关消息（私聊 + 项目群）；夸夸群的消息不进项目记忆抽取。"""
+def _runtime_group_profiles():
+    """运行时群配置：优先读 daemon.GROUP_PROFILES（真实群名只在运行期配置里），失败回退环境变量。"""
+    try:
+        import luohe_daemon as dm
+        focus = (getattr(dm, "FOCUS_GROUP", "") or "").strip()
+        profiles = getattr(dm, "GROUP_PROFILES", None)
+        enabled = getattr(dm, "ENABLED_GROUPS", None)
+        if isinstance(profiles, dict) and profiles:
+            names = [g for g in profiles if g in enabled] if enabled else list(profiles.keys())
+            if focus and focus in profiles and focus not in names:
+                names.insert(0, focus)
+            out = {}
+            for g in names:
+                if g not in profiles:
+                    continue
+                p = profiles.get(g) or {}
+                aliases = [str(a).strip() for a in (p.get("aliases") or [g]) if str(a).strip()]
+                out[g] = {"short": str(p.get("short") or ""), "aliases": aliases or [g]}
+            if focus and focus not in out:
+                out = {focus: {"short": "", "aliases": [focus]}, **out}
+            if out:
+                return (focus or next(iter(out))), out
+    except Exception:
+        pass
+    focus = (os.environ.get("LUOHE_FOCUS_GROUP") or "项目群").strip()
+    out = {focus: {"short": "项目群", "aliases": [focus]}}
+    other = (os.environ.get("LUOHE_KUAKUA_GROUP") or "").strip()
+    if other and other != focus:
+        out[other] = {"short": "", "aliases": [other]}
+    return focus, out
+
+
+def _group_configs():
+    focus, raw_groups = _runtime_group_profiles()
+    reg = _load_registry()
+    if not focus:
+        focus = next(iter(raw_groups), "")
+    if not reg.get("legacy_focus") and focus:
+        reg["legacy_focus"] = focus
+    legacy_focus = reg.get("legacy_focus") or focus
+    reg_groups = reg["groups"]
+    ordered = []
+    if focus:
+        ordered.append(focus)
+    for g in raw_groups:
+        if g and g not in ordered:
+            ordered.append(g)
+    used = set()
+    for g, e in reg_groups.items():
+        if g not in ordered and isinstance(e, dict) and e.get("slug"):
+            used.add(e["slug"])
+    cfgs = []
+    for g in ordered:
+        p = raw_groups.get(g) or {}
+        entry = reg_groups.get(g) if isinstance(reg_groups.get(g), dict) else {}
+        slug = str(entry.get("slug") or "").strip()
+        if not slug:
+            cand = _slugify(p.get("short") or g)
+            slug = cand
+            n = 2
+            while slug in used:
+                slug = "%s_%d" % (cand, n)
+                n += 1
+            entry = dict(entry)
+            entry["slug"] = slug
+            reg_groups[g] = entry
+        if slug in used:
+            cand = slug
+            n = 2
+            while slug in used:
+                slug = "%s_%d" % (cand, n)
+                n += 1
+            entry = dict(entry)
+            entry["slug"] = slug
+            reg_groups[g] = entry
+        used.add(slug)
+        aliases = [str(a).strip() for a in (p.get("aliases") or []) if str(a).strip()]
+        if g not in aliases:
+            aliases = [g] + aliases
+        cfgs.append({
+            "group": g,
+            "slug": slug,
+            "short": str(p.get("short") or ""),
+            "aliases": aliases,
+            "focus": bool(focus and g == focus),
+            "legacy": bool(focus and g == focus and legacy_focus == g),
+        })
+    new_reg = {"legacy_focus": legacy_focus, "groups": reg_groups}
+    if new_reg != _load_registry():
+        try:
+            with memory_lock():
+                tmp = GROUPS_REGISTRY_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(new_reg, f, ensure_ascii=False, indent=1)
+                os.replace(tmp, GROUPS_REGISTRY_FILE)
+        except Exception:
+            pass
+    return cfgs
+
+
+def _resolve_group_cfg(group=None):
+    cfgs = _group_configs()
+    if not cfgs:
+        return None
+    if not group:
+        for c in cfgs:
+            if c["focus"]:
+                return c
+        return cfgs[0]
+    g = str(group).strip()
+    for c in cfgs:
+        if g == c["group"] or g == c["slug"] or (c["short"] and g == c["short"]):
+            return c
+        if g in c["aliases"]:
+            return c
+    return None
+
+
+def _group_paths(cfg):
+    if cfg.get("legacy"):
+        return {
+            "group_md": GROUP_MEMORY,
+            "members_md": MEMBERS_MEMORY,
+            "extract_state": EXTRACT_STATE_FILE,
+            "profile_state": PROFILE_STATE_FILE,
+        }
+    slug = cfg.get("slug") or _slugify(cfg.get("group") or "group")
+    return {
+        "group_md": os.path.join(MEMORY_DIR, "group_%s.md" % slug),
+        "members_md": os.path.join(MEMORY_DIR, "members_%s.md" % slug),
+        "extract_state": os.path.join(MEMORY_DIR, ".extract_state_%s.json" % slug),
+        "profile_state": os.path.join(MEMORY_DIR, ".profile_state_%s.json" % slug),
+    }
+
+
+def _title_matches(title, cfg):
+    t = (title or "").strip()
+    if not t or not cfg:
+        return False
+    g = (cfg.get("group") or "").strip()
+    if g and (t == g or g in t):
+        return True
+    if not cfg.get("focus"):
+        for a in cfg.get("aliases") or []:
+            if a and t == a:
+                return True
+    return False
+
+
+def _ensure_group_card(path, group):
+    if os.path.exists(path):
+        return False
+    os.makedirs(os.path.dirname(path) or MEMORY_DIR, exist_ok=True)
+    text = ("# 群档案：%s\n\n"
+            "> 长期记忆（自动生成）。人工区可改；末尾 auto 区由助手自动追加。\n\n"
+            "## 群概况\n- 群名：%s\n\n%s\n%s\n" % (group, group, AUTO_START, AUTO_END))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return True
+
+
+def _ensure_members_file(path, group):
+    if os.path.exists(path):
+        return False
+    os.makedirs(os.path.dirname(path) or MEMORY_DIR, exist_ok=True)
+    text = ("# 群成员卡：%s\n\n"
+            "> 每个成员一个 `### 昵称` 小节。人工维护区可改；自动提取的新信息会追加到对应成员小节下，新成员会自动新建小节。\n\n"
+            "%s\n%s\n" % (group, AUTO_START, AUTO_END))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return True
+
+
+def _read_text_capped(path, cap=4000):
+    text = _read(path).strip()
+    if len(text) <= cap:
+        return text
+    head = int(cap * 0.6)
+    tail = cap - head
+    return text[:head].rstrip() + "\n…（中间略）…\n" + text[-tail:].lstrip()
+
+
+def _member_card_in_text(text, name):
+    name = (name or "").strip()
+    if not name:
+        return ""
+    lines = (text or "").splitlines()
+    hit = None
+    for i, ln in enumerate(lines):
+        if ln.startswith("### "):
+            title = ln[4:].strip()
+            if title == name or (title and (title in name or name in title)):
+                hit = i
+                break
+    if hit is None:
+        return ""
+    out = [lines[hit]]
+    for ln in lines[hit + 1:]:
+        if ln.startswith("### ") or ln.strip().startswith("<!-- auto:"):
+            break
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+def group_context_parts(group, sender=None, card_cap=GROUP_CAP, member_cap=1200):
+    """读取某个群的档案/成员名单/当前说话人成员卡，供回复上下文注入；缺失时返回空，不回退读别的群。"""
+    cfg = _resolve_group_cfg(group)
+    if not cfg:
+        return []
+    paths = _group_paths(cfg)
+    parts = []
+    card = _read_text_capped(paths["group_md"], card_cap)
+    if card:
+        parts.append("【群档案】\n" + card)
+    names = _roster(paths["members_md"])
+    if names:
+        parts.append("【群成员名单】\n" + "、".join(names[:80]))
+    if sender:
+        mcard = _member_card_in_text(_read_text_capped(paths["members_md"], 12000), sender)
+        if mcard:
+            if len(mcard) > member_cap:
+                mcard = mcard[:member_cap - 1] + "…"
+            parts.append("【当前说话人成员卡】\n" + mcard)
+    return parts
+
+
+def other_groups_context(cap=OTHER_GROUPS_CTX_CAP):
+    """非焦点群记忆的简要汇总（私聊查各群/成员画像时用），总量受 cap 限制。"""
+    blocks = []
+    for cfg in _group_configs():
+        if cfg.get("focus"):
+            continue
+        paths = _group_paths(cfg)
+        card = _read_text_capped(paths["group_md"], 1600)
+        members = _read_text_capped(paths["members_md"], 1600)
+        sub = []
+        if card:
+            sub.append("【群档案：%s】\n%s" % (cfg["group"], card))
+        if members:
+            sub.append("【群成员卡：%s】\n%s" % (cfg["group"], members))
+        if sub:
+            blocks.append("\n".join(sub))
+    if not blocks:
+        return ""
+    text = "\n\n".join(blocks)
+    if len(text) > cap:
+        text = text[:cap - 1] + "…"
+    return "【其他群记忆】\n" + text
+
+
+def _relevant_messages(group=None, cfg=None):
+    """按群取相关消息：焦点群沿用「私聊 + 焦点群」旧语义；其他群只取本群消息。"""
+    cfg = cfg or _resolve_group_cfg(group)
+    if not cfg:
+        return []
     out = []
     for r in _read_jsonl(MSG_FILE):
         if r.get("chat_type") == "private":
-            out.append(r)
+            if cfg.get("focus"):
+                out.append(r)
             continue
-        title = r.get("title") or ""
-        focus_group = os.environ.get("LUOHE_FOCUS_GROUP", "项目群")
-        if focus_group and focus_group in title:
+        if _title_matches(r.get("title"), cfg):
+            out.append(r)
+    return out
+
+
+def _raw_rows_for(cfg, raw_all=None):
+    if not cfg:
+        return []
+    if raw_all is None:
+        raw_all = _read_jsonl(GROUP_RAW_FILE)
+    out = []
+    for r in raw_all:
+        g = (r.get("group") or "").strip()
+        if not g:
+            if cfg.get("focus"):
+                out.append(r)
+            continue
+        if g == cfg.get("group") or g in (cfg.get("aliases") or []):
+            out.append(r)
+        elif cfg.get("focus") and (cfg.get("group") or "") in g:
             out.append(r)
     return out
 
@@ -241,13 +535,16 @@ def _norm(s):
 
 # ---------- group_raw.jsonl 入库（watcher 调） ----------
 
-def log_group_raw(units):
-    """watcher 每次 OCR 到群聊新消息时调用：追加到 group_raw.jsonl（按最近 40 条去重）。"""
+def log_group_raw(units, group=None):
+    """watcher 每次 OCR 到群聊新消息时调用：追加到 group_raw.jsonl（按群内最近 40 条去重）。"""
     if not units:
         return 0
+    cfg = _resolve_group_cfg(group)
+    gname = cfg["group"] if cfg else (str(group).strip() if group else "")
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with memory_lock():
-        recent = _read_jsonl(GROUP_RAW_FILE)[-40:]
+        all_rows = _read_jsonl(GROUP_RAW_FILE)
+        recent = _raw_rows_for(cfg, all_rows)[-40:] if cfg else all_rows[-40:]
         seen = {((r.get("sender") or "").strip(), (r.get("text") or "").strip()) for r in recent}
         add = []
         for u in units:
@@ -259,7 +556,7 @@ def log_group_raw(units):
             if key in seen:
                 continue
             seen.add(key)
-            add.append({"time": now, "sender": sender, "text": text})
+            add.append({"time": now, "sender": sender, "text": text, "group": gname})
         if add:
             with open(GROUP_RAW_FILE, "a", encoding="utf-8") as f:
                 for r in add:
@@ -450,19 +747,20 @@ def _extract_prompt(proj, grp, msgs, raw_new):
     return "\n".join(lines)
 
 
-def extract_memories(manual=False):
-    """记忆抽取一次。返回 summary dict。"""
-    relevant = _relevant_messages()
+def _extract_focus_legacy(cfg, manual=False):
+    """焦点群（沿用旧 project.md / group_2027.md / 旧状态）抽取一次。"""
+    relevant = _relevant_messages(cfg=cfg)
     n_msg = len(relevant)
-    n_raw = _line_count(GROUP_RAW_FILE)
+    raw_all = _read_jsonl(GROUP_RAW_FILE)
+    focus_raw = _raw_rows_for(cfg, raw_all)
+    n_raw = len(focus_raw)
     ex = _load_state(EXTRACT_STATE_FILE)
     msgs = relevant[-EXTRACT_INPUT_LIMIT:]
-    raw_all = _read_jsonl(GROUP_RAW_FILE)
     start_raw = int(ex.get("raw_line") or 0)
-    if manual and start_raw >= len(raw_all):
-        raw_new = raw_all[-EXTRACT_INPUT_LIMIT:]
+    if manual and start_raw >= len(focus_raw):
+        raw_new = focus_raw[-EXTRACT_INPUT_LIMIT:]
     else:
-        raw_new = raw_all[start_raw:][-EXTRACT_RAW_LIMIT:]
+        raw_new = focus_raw[start_raw:][-EXTRACT_RAW_LIMIT:]
     if not msgs and not raw_new:
         log("extract: 无可抽取消息，跳过")
         return {"ok": False, "reason": "no_data"}
@@ -506,10 +804,117 @@ def extract_memories(manual=False):
             "conflicts": res["conflicts"], "dup": res["dup"], "sec": round(dt, 1)}
 
 
+def _group_extract_prompt(cfg, grp, msgs):
+    lines = [
+        "你是微信群聊记忆抽取器。只输出一个 JSON 对象，不要任何解释或代码块标记。",
+        "",
+        "【任务】从下面新消息里抽取值得长期记住的群事实，更新群「%s」的群档案。" % cfg["group"],
+        "只抽：群主题与常见话题、群规则/约定、活动与打卡安排、关键决定、时间点、成员动态（谁在做什么）、待办/承诺变化。",
+        "不抽：寒暄、表情、重复信息、助手已回过的客套话、单次知识问答的具体答案（除非沉淀为长期约定或结论）。",
+        "",
+        "【规则】",
+        "1. 每条 text ≤60 字，第三人称陈述句，写清谁/什么时候/做了什么。",
+        "2. 与旧群档案已有内容重复的不要输出。",
+        "3. 与旧群档案矛盾的新信息不要覆盖：放 conflicts，reason 写清与旧档案哪句冲突（会被标「待确认」）。",
+        "4. 不确定的不要编造；confidence 用 high/medium/low。",
+        "5. 输出格式：",
+        '{"group_updates":[{"text":"...","time":"MM-DD HH:MM","confidence":"high"}],'
+        ' "conflicts":[{"target":"group","text":"...","reason":"...","time":"MM-DD HH:MM"}]}',
+        "没有就给空数组。",
+        "",
+        "【现有群档案】",
+        grp or "(空)",
+        "",
+        "【新消息 · 本群最近 %d 条（含助手回复）】" % len(msgs),
+    ]
+    if not msgs:
+        lines.append("(无)")
+    for r in msgs:
+        ts = _fmt_ts(r.get("time"))
+        sender = r.get("sender") or "群友"
+        txt = r.get("text") or ""
+        rep = (r.get("reply") or "").strip()
+        if r.get("replied") and rep:
+            lines.append("[%s] %s: %s → 助手回: %s" % (ts, sender, txt, rep))
+        else:
+            lines.append("[%s] %s: %s (%s)" % (ts, sender, txt, r.get("note") or "未回"))
+    return "\n".join(lines)
+
+
+def _extract_group(cfg, manual=False):
+    """非焦点群抽取：按群独立文件/状态，首次触发即有 1 条就建卡，积压按每批 20 条排空。"""
+    paths = _group_paths(cfg)
+    state_path = paths["extract_state"]
+    _ensure_group_card(paths["group_md"], cfg["group"])
+    relevant = _relevant_messages(cfg=cfg)
+    ex = _load_state(state_path)
+    cursor = int(ex.get("msg_line") or 0)
+    if cursor > len(relevant):
+        cursor = 0
+    pending = relevant[cursor:]
+    reextract = False
+    if pending:
+        batch = pending[:EXTRACT_INPUT_LIMIT]
+    elif manual and relevant:
+        batch = relevant[-EXTRACT_INPUT_LIMIT:]
+        reextract = True
+    else:
+        log("extract[%s]: 无可抽取消息，跳过" % cfg["group"])
+        return {"ok": False, "reason": "no_data", "target": cfg["group"]}
+    grp = _read(paths["group_md"])
+    prompt = _group_extract_prompt(cfg, grp, batch)
+    t0 = time.time()
+    out = call_mcode(prompt)
+    dt = time.time() - t0
+    data = parse_json_obj(out)
+    if not isinstance(data, dict):
+        log("extract[%s]: LLM 输出无法解析（%.1fs）：%r" % (cfg["group"], dt, (out or "")[:160]))
+        with memory_lock():
+            ex = _load_state(state_path)
+            ex["last_fail_ts"] = time.time()
+            _save_state(state_path, ex)
+        return {"ok": False, "reason": "bad_output", "target": cfg["group"], "sec": round(dt, 1)}
+    with memory_lock():
+        _ensure_group_card(paths["group_md"], cfg["group"])
+        grp_now = _read(paths["group_md"])
+        res = _apply_updates("", grp_now, data)
+        if res["group_bullets"]:
+            _write_with_bak(paths["group_md"], res["group_text"])
+        new_cursor = len(relevant) if reextract else cursor + len(batch)
+        ex = _load_state(state_path)
+        ex.update({
+            "msg_line": new_cursor,
+            "raw_line": len(_raw_rows_for(cfg)),
+            "draining": bool(new_cursor < len(relevant)),
+            "last_run_ts": time.time(),
+            "last_run": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "last_added_project": 0,
+            "last_added_group": res["grp_added"],
+            "last_conflicts": res["conflicts"],
+        })
+        ex.pop("last_fail_ts", None)
+        _save_state(state_path, ex)
+    log("extract[%s]: +%d group, %d conflicts, %d dup, %d invalid (%.1fs)"
+        % (cfg["group"], res["grp_added"], res["conflicts"], res["dup"], res["invalid"], dt))
+    return {"ok": True, "target": cfg["group"], "project": 0, "group": res["grp_added"],
+            "conflicts": res["conflicts"], "dup": res["dup"], "sec": round(dt, 1)}
+
+
+def extract_memories(manual=False, group=None):
+    """记忆抽取一次。group 为 None 时跑焦点群；其他群按群独立抽取。返回 summary dict。"""
+    cfg = _resolve_group_cfg(group)
+    if cfg is None:
+        log("extract: 未知群 %r" % (group,))
+        return {"ok": False, "reason": "unknown_group"}
+    if cfg.get("legacy"):
+        return _extract_focus_legacy(cfg, manual=manual)
+    return _extract_group(cfg, manual=manual)
+
+
 # ---------- 群成员画像器 ----------
 
-def _roster():
-    text = _read(MEMBERS_MEMORY)
+def _roster(path=None):
+    text = _read(path or MEMBERS_MEMORY)
     names = []
     for ln in text.splitlines():
         if ln.strip().startswith("<!-- auto:"):
@@ -558,7 +963,7 @@ def _member_section(text, name):
     return "\n".join(out).strip() if hit else ""
 
 
-def replace_member_section(text, name, card_body):
+def replace_member_section(text, name, card_body, create=False):
     lines = text.splitlines()
     out = []
     i = 0
@@ -579,7 +984,23 @@ def replace_member_section(text, name, card_body):
     res = "\n".join(out)
     if not res.endswith("\n"):
         res += "\n"
-    return res if replaced else text
+    if replaced:
+        return res
+    if not create:
+        return text
+    section = "### " + name + "\n" + (card_body or "").rstrip() + "\n"
+    if AUTO_START in text:
+        idx = text.find(AUTO_START)
+        before = text[:idx].rstrip()
+        after = text[idx:]
+        prefix = (before + "\n\n") if before else ""
+        res = prefix + section + "\n" + after
+    else:
+        base = text.rstrip()
+        res = (base + "\n\n" if base else "") + section
+    if not res.endswith("\n"):
+        res += "\n"
+    return res
 
 
 def _sanitize_card(card, today, name):
@@ -629,8 +1050,8 @@ def _profile_prompt(name, card, rows, today):
     return "\n".join(lines)
 
 
-def profile_members(manual=False):
-    """群成员画像一次（只跑当日有新发言的 roster 成员）。返回 summary。"""
+def _profile_focus_legacy(cfg, manual=False):
+    """焦点群成员画像（旧行为：只读当日 group_raw + 既有 roster）。"""
     now = datetime.datetime.now()
     today = now.strftime("%Y-%m-%d")
     raw = _read_jsonl(GROUP_RAW_FILE)
@@ -686,6 +1107,130 @@ def profile_members(manual=False):
     log("profile: updated=%s skipped=%s failed=%s" % (updated, skipped, failed))
     return {"ok": not failed, "updated": len(updated), "skipped": len(skipped), "failed": len(failed),
             "names": updated}
+
+
+def _group_profile_prompt(cfg, name, card, rows, today, scope):
+    lines = [
+        "你是微信群成员画像器。只输出一个 JSON 对象，不要解释或代码块标记。",
+        "",
+        "【任务】根据旧成员卡和 %s 在「%s」%s的发言，更新这个成员的画像卡。" % (name, cfg["group"], scope),
+        "",
+        "【规则】",
+        "1. 只写发言里能证实的事实；不臆测性格，不编造没说过的事。",
+        "2. 五个字段：角色 / 分工 / 关注点 / 近况 / 上次更新日。旧卡里仍然有效的信息保留，新事实合并或替换过期信息。",
+        "3. card 字段输出完整成员卡正文：markdown 无序列表（每行以「- 」开头），不要 ### 标题，不要别的段落。",
+        "4. 近况写%s说过/做过的事（有日期带上）；上次更新日写 %s。" % (scope, today),
+        '5. 发言没有产生任何新信息就返回 {"skip": true}。',
+        '6. 输出格式：{"card":"- 角色：...\\n- 分工：...\\n- 关注点：...\\n- 近况：...\\n- 上次更新日：%s","new_facts":["..."]}' % today,
+        "",
+        "【旧成员卡】",
+        card or "### " + name + "\n(暂无)",
+        "",
+        "【%s %s群聊发言】" % (name, scope),
+    ]
+    for r in rows:
+        lines.append("[%s] %s" % (_fmt_ts(r.get("time")), r.get("text") or ""))
+    return "\n".join(lines)
+
+
+def _profile_group(cfg, manual=False):
+    """非焦点群成员画像：优先当日 group_raw、无则回退当日消息；没有卡片的成员按近期历史首次建档。"""
+    now = datetime.datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    paths = _group_paths(cfg)
+    state_path = paths["profile_state"]
+    members_path = paths["members_md"]
+    raw_rows = _raw_rows_for(cfg)
+    msg_rows = _relevant_messages(cfg=cfg)
+    today_raw = [r for r in raw_rows if (r.get("time") or "").startswith(today)]
+    if today_raw:
+        today_rows = today_raw
+    else:
+        today_rows = [{"time": r.get("time"), "sender": r.get("sender") or "", "text": r.get("text") or ""}
+                      for r in msg_rows if (r.get("time") or "").startswith(today)]
+    all_rows = msg_rows if msg_rows else raw_rows
+    vp = _load_state(state_path)
+    vp.setdefault("members", {})
+    if not today_rows and not all_rows:
+        log("profile[%s]: 无可用消息，跳过" % cfg["group"])
+        vp.update({"last_date": today, "last_run": now.strftime("%Y-%m-%d %H:%M:%S")})
+        with memory_lock():
+            _save_state(state_path, vp)
+        return {"ok": True, "target": cfg["group"], "updated": 0, "skipped": 0, "failed": 0,
+                "reason": "no_today_messages"}
+    _ensure_members_file(members_path, cfg["group"])
+    text = _read(members_path)
+    names = _roster(members_path)
+
+    def _add_sender(s):
+        s = (s or "").strip()
+        if not s or len(s) > 24 or s in BOT_SENDER_NAMES:
+            return
+        if s not in names:
+            names.append(s)
+
+    for r in today_rows:
+        _add_sender(r.get("sender"))
+    for r in all_rows:
+        _add_sender(r.get("sender"))
+    updated, skipped, failed = [], [], []
+    for name in names:
+        section = _member_section(text, name)
+        mrows_today = [r for r in today_rows if _sender_match(name, r.get("sender") or "")]
+        if section:
+            mrows = mrows_today
+            scope = "今日（%s）" % today
+        else:
+            hist = [r for r in all_rows if _sender_match(name, r.get("sender") or "")]
+            mrows = hist[-PROFILE_HISTORY_LIMIT:]
+            scope = "近期"
+        if not mrows:
+            continue
+        out = call_mcode(_group_profile_prompt(cfg, name, section, mrows, today, scope))
+        data = parse_json_obj(out)
+        if not isinstance(data, dict):
+            failed.append(name)
+            log("profile[%s]: %s 输出无法解析" % (cfg["group"], name))
+            continue
+        if data.get("skip"):
+            skipped.append(name)
+            log("profile[%s]: %s skip（无新信息）" % (cfg["group"], name))
+            continue
+        body = _sanitize_card(str(data.get("card") or ""), today, name)
+        if not body:
+            skipped.append(name)
+            log("profile[%s]: %s card 为空/超长，跳过" % (cfg["group"], name))
+            continue
+        new_text = replace_member_section(text, name, body, create=True)
+        if new_text != text:
+            text = new_text
+            updated.append(name)
+            log("profile[%s]: %s %s（%d 条发言）" % (cfg["group"], name, "更新" if section else "新建", len(mrows)))
+    if updated:
+        with memory_lock():
+            _write_with_bak(members_path, text)
+    vp["members"].update({n: today for n in (updated + skipped)})
+    vp["last_run"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    if not failed:
+        vp["last_date"] = today
+        vp.pop("last_fail_ts", None)
+    else:
+        vp["last_fail_ts"] = time.time()
+    with memory_lock():
+        _save_state(state_path, vp)
+    log("profile[%s]: updated=%s skipped=%s failed=%s" % (cfg["group"], updated, skipped, failed))
+    return {"ok": not failed, "target": cfg["group"], "updated": len(updated), "skipped": len(skipped),
+            "failed": len(failed), "names": updated}
+
+
+def profile_members(manual=False, group=None):
+    """群成员画像一次。group 为 None 时跑焦点群（旧行为）。返回 summary。"""
+    cfg = _resolve_group_cfg(group)
+    if cfg is None:
+        return {"ok": False, "reason": "unknown_group"}
+    if cfg.get("legacy"):
+        return _profile_focus_legacy(cfg, manual=manual)
+    return _profile_group(cfg, manual=manual)
 
 
 # ---------- auto 区滚动归并 ----------
@@ -801,10 +1346,19 @@ def _plan_consolidate(text, kind, now=None):
     }
 
 
-def _consolidate_prompt(kind, history_body, merged_lines, max_chars):
-    title = "项目卡 project.md" if kind == "project" else "群档案 group_2027.md"
+def _consolidate_prompt(kind, history_body, merged_lines, max_chars, group=None, card_name=None):
+    legacy_like = (group is None or group.get("legacy"))
+    if kind == "project":
+        title = "项目卡 project.md"
+        intro = "你是梅花拳元旦视频项目的记忆卡维护器。只输出一个 JSON 对象，不要任何解释或代码块标记。"
+    elif legacy_like:
+        title = "群档案 group_2027.md"
+        intro = "你是梅花拳元旦视频项目的记忆卡维护器。只输出一个 JSON 对象，不要任何解释或代码块标记。"
+    else:
+        title = "群档案 %s" % (card_name or ("group_%s.md" % (group.get("slug") or "group")))
+        intro = "你是微信群记忆卡维护器。只输出一个 JSON 对象，不要任何解释或代码块标记。"
     lines = [
-        "你是梅花拳元旦视频项目的记忆卡维护器。只输出一个 JSON 对象，不要任何解释或代码块标记。",
+        intro,
         "",
         "【任务】把 %s 的 auto 区里这些过期待归并记录压缩成一段「历史摘要」，供后续长期记忆使用。" % title,
         "【保留】拍板的决定、分工变化、时间节点、已交付产出、未完成承诺/待办、稳定事实。",
@@ -822,14 +1376,15 @@ def _consolidate_prompt(kind, history_body, merged_lines, max_chars):
     return "\n".join(lines)
 
 
-def consolidate_card(path, kind, now=None):
+def consolidate_card(path, kind, now=None, group=None, card_name=None):
     """对一张卡做一次 auto 区滚动归并。返回 summary dict。"""
     now = now or datetime.datetime.now()
     text = _read(path)
     plan = _plan_consolidate(text, kind, now=now)
     if not plan:
         return {"ok": True, "changed": False, "reason": "nothing_to_merge"}
-    prompt = _consolidate_prompt(kind, plan["history_body"], plan["merged_lines"], HISTORY_MAX_CHARS)
+    prompt = _consolidate_prompt(kind, plan["history_body"], plan["merged_lines"], HISTORY_MAX_CHARS,
+                                 group=group, card_name=card_name)
     t0 = time.time()
     out = call_mcode(prompt)
     dt = time.time() - t0
@@ -868,26 +1423,50 @@ def consolidate_card(path, kind, now=None):
             "range": "%s～%s" % (plan["start_label"], plan["end_label"])}
 
 
-def consolidate_memories(now=None):
-    """检查并归并 project.md / group_2027.md 的 auto 区。返回 summary dict。"""
+def _consolidate_targets(cfgs):
+    out = []
+    for cfg in cfgs:
+        paths = _group_paths(cfg)
+        if cfg.get("focus"):
+            out.append(("project", PROJECT_MEMORY, None, None))
+        out.append(("group", paths["group_md"], cfg,
+                    "group_2027.md" if cfg.get("legacy") else os.path.basename(paths["group_md"])))
+    return out
+
+
+def consolidate_memories(now=None, group=None):
+    """检查并归并所有群档案（焦点群另含 project.md）的 auto 区。返回 summary dict。"""
     now = now or datetime.datetime.now()
     ts_now = now.timestamp()
     results = {}
     any_fail = False
     changed = False
-    for kind, path in (("project", PROJECT_MEMORY), ("group", GROUP_MEMORY)):
+    cfgs = _group_configs()
+    if group:
+        cfg = _resolve_group_cfg(group)
+        if cfg is None:
+            return {"ok": False, "changed": False, "results": {}, "reason": "unknown_group"}
+        targets = [t for t in _consolidate_targets(cfgs)
+                   if t[2] is not None and t[2]["group"] == cfg["group"]]
+    else:
+        targets = _consolidate_targets(cfgs)
+    for kind, path, cfg, card_name in targets:
+        if kind == "group" and cfg is not None:
+            key = "group" if cfg.get("legacy") else "group:" + (cfg.get("slug") or cfg["group"])
+        else:
+            key = kind
         try:
-            r = consolidate_card(path, kind, now=now)
+            r = consolidate_card(path, kind, now=now, group=cfg, card_name=card_name)
         except Exception as e:  # noqa: BLE001
-            log("consolidate[%s] crash: %r" % (kind, e))
+            log("consolidate[%s] crash: %r" % (key, e))
             r = {"ok": False, "changed": False, "reason": "crash"}
-        results[kind] = r
+        results[key] = r
         if not r.get("ok"):
             any_fail = True
         if r.get("changed"):
             changed = True
             log("consolidate[%s]: 归并 %d 条旧记录 → 摘要 %d 字（%s）"
-                % (kind, r.get("merged", 0), r.get("summary_chars", 0), r.get("range", "")))
+                % (key, r.get("merged", 0), r.get("summary_chars", 0), r.get("range", "")))
     if changed or any_fail:
         with memory_lock():
             cs = _load_state(CONSOLIDATE_STATE_FILE)
@@ -905,47 +1484,86 @@ def consolidate_memories(now=None):
 # ---------- 定时触发（watcher 主循环调 tick） ----------
 
 def _ensure_baseline():
-    """首次运行：把 extract 状态基线设成当前行数，避免刚上线就对旧消息跑一次。"""
-    if os.path.exists(EXTRACT_STATE_FILE):
+    """首次运行：把焦点群 extract 状态基线设成当前行数，避免刚上线就对旧消息跑一次。"""
+    cfg = _resolve_group_cfg()
+    if not cfg or not cfg.get("legacy") or os.path.exists(EXTRACT_STATE_FILE):
         return
     with memory_lock():
         if os.path.exists(EXTRACT_STATE_FILE):
             return
         _save_state(EXTRACT_STATE_FILE, {
-            "msg_line": len(_relevant_messages()),
-            "raw_line": _line_count(GROUP_RAW_FILE),
+            "msg_line": len(_relevant_messages(cfg=cfg)),
+            "raw_line": len(_raw_rows_for(cfg)),
             "last_run_ts": time.time(),
             "last_run": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "baseline": True,
         })
 
 
+def _group_has_rows(cfg):
+    if _raw_rows_for(cfg):
+        return True
+    return bool(_relevant_messages(cfg=cfg))
+
+
 def _due_jobs(now=None):
     now = now or datetime.datetime.now()
-    _ensure_baseline()
+    cfgs = _group_configs()
+    focus_cfg = next((c for c in cfgs if c["focus"]), None)
+    if focus_cfg and focus_cfg.get("legacy"):
+        _ensure_baseline()
     jobs = []
-    ex = _load_state(EXTRACT_STATE_FILE)
-    n_msg = len(_relevant_messages())
-    n_raw = _line_count(GROUP_RAW_FILE)
-    new_msg = max(0, n_msg - int(ex.get("msg_line") or 0))
-    new_raw = max(0, n_raw - int(ex.get("raw_line") or 0))
-    new_total = new_msg + new_raw
-    if new_total > 0 and (time.time() - float(ex.get("last_fail_ts") or 0) >= FAIL_BACKOFF_SEC):
-        if new_total >= EXTRACT_MSG_BATCH:
-            jobs.append("extract")
-        elif time.time() - float(ex.get("last_run_ts") or 0) >= EXTRACT_INTERVAL_SEC:
-            jobs.append("extract")
-    vp = _load_state(PROFILE_STATE_FILE)
+    ts = time.time()
+    for cfg in cfgs:
+        paths = _group_paths(cfg)
+        state_path = paths["extract_state"]
+        ex = _load_state(state_path)
+        if ts - float(ex.get("last_fail_ts") or 0) < FAIL_BACKOFF_SEC:
+            continue
+        n_msg = len(_relevant_messages(cfg=cfg))
+        if cfg.get("legacy"):
+            raw_group = _raw_rows_for(cfg)
+            new_msg = max(0, n_msg - int(ex.get("msg_line") or 0))
+            new_raw = max(0, len(raw_group) - int(ex.get("raw_line") or 0))
+            new_total = new_msg + new_raw
+            if new_total > 0:
+                if new_total >= EXTRACT_MSG_BATCH:
+                    jobs.append(("extract", cfg["group"]))
+                elif ts - float(ex.get("last_run_ts") or 0) >= EXTRACT_INTERVAL_SEC:
+                    jobs.append(("extract", cfg["group"]))
+        else:
+            cursor = int(ex.get("msg_line") or 0)
+            if cursor > n_msg:
+                cursor = 0
+            new_msg = n_msg - cursor
+            if new_msg <= 0:
+                continue
+            if not os.path.exists(state_path):
+                jobs.append(("extract", cfg["group"]))
+            elif (ex.get("draining") or new_msg >= EXTRACT_MSG_BATCH
+                  or ts - float(ex.get("last_run_ts") or 0) >= EXTRACT_INTERVAL_SEC):
+                jobs.append(("extract", cfg["group"]))
     today = now.strftime("%Y-%m-%d")
-    if (now.hour >= PROFILE_HOUR and vp.get("last_date") != today
-            and time.time() - float(vp.get("last_fail_ts") or 0) >= FAIL_BACKOFF_SEC):
-        jobs.append("profile")
+    for cfg in cfgs:
+        paths = _group_paths(cfg)
+        vp = _load_state(paths["profile_state"])
+        if ts - float(vp.get("last_fail_ts") or 0) < FAIL_BACKOFF_SEC:
+            continue
+        if vp.get("last_date") == today:
+            continue
+        if cfg.get("legacy"):
+            if now.hour >= PROFILE_HOUR:
+                jobs.append(("profile", cfg["group"]))
+        else:
+            members_exists = os.path.exists(paths["members_md"])
+            if now.hour >= PROFILE_HOUR or (not members_exists and _group_has_rows(cfg)):
+                jobs.append(("profile", cfg["group"]))
     cs = _load_state(CONSOLIDATE_STATE_FILE)
     ts_now = now.timestamp()
     if (ts_now - float(cs.get("last_fail_ts") or 0) >= FAIL_BACKOFF_SEC
             and ts_now - float(cs.get("last_run_ts") or 0) >= CONSOLIDATE_COOLDOWN_SEC):
         need = False
-        for kind, path in (("project", PROJECT_MEMORY), ("group", GROUP_MEMORY)):
+        for kind, path, cfg, card_name in _consolidate_targets(cfgs):
             try:
                 if _plan_consolidate(_read(path), kind, now=now):
                     need = True
@@ -953,21 +1571,22 @@ def _due_jobs(now=None):
             except Exception:  # noqa: BLE001
                 pass
         if need:
-            jobs.append("consolidate")
+            jobs.append(("consolidate", None))
     return jobs
 
 
 def _run_jobs(jobs):
     for j in jobs:
+        name, group = (j[0], j[1]) if isinstance(j, (tuple, list)) else (j, None)
         try:
-            if j == "extract":
-                extract_memories()
-            elif j == "profile":
-                profile_members()
-            elif j == "consolidate":
-                consolidate_memories()
+            if name == "extract":
+                extract_memories(group=group)
+            elif name == "profile":
+                profile_members(group=group)
+            elif name == "consolidate":
+                consolidate_memories(group=group)
         except Exception as e:  # noqa: BLE001
-            log("%s crash: %r" % (j, e))
+            log("%s crash: %r" % (name, e))
 
 
 def tick(paused=False):
@@ -993,6 +1612,19 @@ def tick(paused=False):
 def status():
     ex = _load_state(EXTRACT_STATE_FILE)
     vp = _load_state(PROFILE_STATE_FILE)
+    groups = {}
+    for cfg in _group_configs():
+        paths = _group_paths(cfg)
+        groups[cfg["group"]] = {
+            "slug": cfg["slug"],
+            "short": cfg["short"],
+            "focus": cfg["focus"],
+            "legacy": cfg["legacy"],
+            "group_md": os.path.basename(paths["group_md"]),
+            "members_md": os.path.basename(paths["members_md"]),
+            "extract_state": _load_state(paths["extract_state"]),
+            "profile_state": _load_state(paths["profile_state"]),
+        }
     info = {
         "base_dir": DATA_DIR,
         "messages_lines": _line_count(MSG_FILE),
@@ -1000,6 +1632,7 @@ def status():
         "extract_state": ex,
         "profile_state": vp,
         "consolidate_state": _load_state(CONSOLIDATE_STATE_FILE),
+        "groups": groups,
         "backups": [f for f in os.listdir(MEMORY_DIR) if f.endswith(".bak")] if os.path.isdir(MEMORY_DIR) else [],
     }
     print(json.dumps(info, ensure_ascii=False, indent=1))
@@ -1012,13 +1645,14 @@ if __name__ == "__main__":
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--consolidate", action="store_true")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--group", default=None, help="群名或 slug（默认焦点群）")
     args = ap.parse_args()
     if args.extract:
-        print(json.dumps(extract_memories(manual=True), ensure_ascii=False))
+        print(json.dumps(extract_memories(manual=True, group=args.group), ensure_ascii=False))
     elif args.profile:
-        print(json.dumps(profile_members(manual=True), ensure_ascii=False))
+        print(json.dumps(profile_members(manual=True, group=args.group), ensure_ascii=False))
     elif args.consolidate:
-        print(json.dumps(consolidate_memories(), ensure_ascii=False))
+        print(json.dumps(consolidate_memories(group=args.group), ensure_ascii=False))
     elif args.status:
         status()
     else:

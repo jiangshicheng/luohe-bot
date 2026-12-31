@@ -259,6 +259,13 @@ def build_context(is_private=False, sender=None, group=None):
         card = _member_card_for(PRIVATE_FOCUS)
         if card:
             parts.append("【对方成员卡】\n" + card)
+        try:
+            import luohe_memory as mm
+            extra = mm.other_groups_context()
+            if extra:
+                parts.append(extra)
+        except Exception:  # noqa: BLE001
+            pass
         lines = _recent_dialogue_lines(MEM_CONTEXT_LIMIT, PRIVATE_FOCUS)
     elif group == FOCUS_GROUP:
         proj = _read_text_capped(PROJECT_MEMORY, MEM_CTX_CAP_PROJECT)
@@ -277,8 +284,17 @@ def build_context(is_private=False, sender=None, group=None):
         lines = _recent_dialogue_lines(MEM_CONTEXT_LIMIT, None)
     else:
         prof = GROUP_PROFILES.get(group) or {}
-        parts.append("【当前群】%s\n你在本群的角色：%s（群主题：今天你练拳了吗？互相夸夸、鼓励每天练拳打卡）"
-                     % (group, prof.get("role") or "群成员"))
+        if group == KUAKUA_GROUP:
+            parts.append("【当前群】%s\n你在本群的角色：%s（群主题：今天你练拳了吗？互相夸夸、鼓励每天练拳打卡）"
+                         % (group, prof.get("role") or "群成员"))
+        else:
+            parts.append("【当前群】%s\n你在本群的角色：%s"
+                         % (group, prof.get("role") or "群成员"))
+        try:
+            import luohe_memory as mm
+            parts.extend(mm.group_context_parts(group, sender))
+        except Exception:  # noqa: BLE001
+            pass
         if sender:
             parts.append("【刚说话的群友】%s" % sender)
         lines = _recent_dialogue_lines(MEM_CONTEXT_LIMIT, group, private_chat=False)

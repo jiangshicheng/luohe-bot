@@ -366,9 +366,9 @@ def try_handle(rows, state):
     t_start = time.time()
     chat_type = "private" if is_private else "group"
     log("NEW %s: %r" % (key, extras))
-    if is_group and group == dm.FOCUS_GROUP:
+    if is_group:
         try:
-            n_raw = mm.log_group_raw(units[-len(extras):])
+            n_raw = mm.log_group_raw(units[-len(extras):], group=group)
             if n_raw:
                 log("RAW +%d group msgs" % n_raw)
         except Exception as e:  # noqa: BLE001
@@ -398,12 +398,12 @@ def try_handle(rows, state):
         if not allowed:
             enabled = dm.group_reply_enabled(group)
             log("skip reply (%s): %s" % ("group reply disabled" if not enabled else "not triggered", content[:60]))
-            if group == dm.KUAKUA_GROUP:
-                # 夸夸群未触发的消息也入库，作为后续回复的上下文
+            if group != dm.FOCUS_GROUP:
+                # 非焦点群未触发回复的消息也入库，作为后续回复上下文与档案/画像抽取输入
                 deferred.append({"time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                  "title": key, "chat_type": "group", "sender": sender,
                                  "text": content, "replied": False, "reply": "",
-                                 "note": "未回复：群回复已关闭" if not enabled else "未回复：未触发夸夸群规则"})
+                                 "note": "未回复：群回复已关闭" if not enabled else "未回复：未触发本群规则"})
             continue
         todo.append((sender, content))
     if not todo:
