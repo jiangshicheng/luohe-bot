@@ -437,7 +437,7 @@ class BioGraph:
                 out["ms"] = round((time.time() - t0) * 1000, 2)
                 return out
 
-        # 2.5) 单实体泛问人物关系（如「燕老师的人物关系」「介绍下韩其昌」）：
+        # 2.5) 单实体泛问人物关系（如「XX的人物关系」「介绍一下XX」）：
         # 汇总该实体全部非事件关系组，按关系类型轮转取块；高置信组出线索，低置信只扩召回
         if not wanted and _OVERVIEW_RE.search(residual):
             best = {}
