@@ -17,3 +17,4 @@ seen.json
 knowledge/*/corpus.jsonl
 knowledge/*/index.npz
 knowledge/*/stamp.json
+knowledge/*/bio_graph*.json

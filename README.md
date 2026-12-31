@@ -12,6 +12,7 @@
 - **梅花拳知识查询助手**：统一身份是专门查梅花拳典籍的助手「洛河大王八」，能介绍自己手上有哪八本书、各自讲什么；问身份/书单/能查什么走快速规则直回，不耗模型。项目群提问/点名才回；夸夸群只接点名与练拳/夸夸相关，普通提问不抢答；私聊直接回。
 - **长期记忆**：`messages.jsonl` 积累对话，后台定时抽取项目卡 / 群档案 / 群成员画像（`luohe_memory.py`），写入 `memory/`；auto 区的旧条目超过 7 天或记忆卡超过上下文上限时，自动滚动归并成一条「历史摘要」（人工维护区永不动，保留最近若干条原文）。
 - **本地知识库 RAG**：`luohe_rag.py` 对自建《中国梅花桩》系列、《铁臂侠韩其昌——一代武林宗师》《梅花拳典籍》《梅花桩典籍之梅拳秘谱》《我的传奇人生——昆仑山上空的燕子》语料做 TF-IDF 检索 + 未登录词子串回退 + 字符覆盖率重排；命中后把带出处（书名·章·节·片段号·语料行号）的原文块注入提示词，要求先逐字引用原文再解释并标出处，答不上来就老实说「这个我先记下」。
+- **知识图谱召回（可选）**：`bio_graph.py` 在传记类离线图谱（`knowledge/<库名>/bio_graph.json` + `bio_graph_stamp.json`，不随仓库分发）上做查询侧别名链接 + 规则意图 + 1–2 跳召回；命中的原文块去重合并进参考块，高置信关系线索（每条带证据片段号）也可直接作为回答依据。仅在图谱命中时把参考预算扩到 ≤5 块 / ≤2000 字（其中结构化线索 ≤200 字）；图谱数据按 corpus sha256 校验，语料重建后自动禁用；`BIO_GRAPH=off` 一键回退纯 TF-IDF，关闭或未命中时输出与 trace 与旧版一致。
 - **链路追踪**：每条新消息帧 / 通知分配 `trace_id`，把 `recv → should_reply → path → gate → retrieve → reference → prompt → mcode → reply → send → final` 各阶段事件写入 `traces.jsonl`（超 5 MB 自动轮转 `.1/.2/.3` 备份），用于复盘和门控标定。详见 [docs/tracing.md](docs/tracing.md)。
 - **省电省额度**：短消息/夸夸群用低 effort，项目事务用高 effort；慢思考前先判要不要查书。
 - **按需省 token**：`mcode --mode lightweight` 会话省去约 7 万字符的 systemPrompt / 工具 schema 固定开销但无工具；回复按内容分流（动手/系统/文件/进度类问题和长问题走标准会话，其余先轻量，轻量回复出现「查不到/先记下」等推脱话术时自动用标准重试），记忆抽取/画像/归并固定走轻量；可用 `MCODE_MODE=standard|lightweight|auto` 强制。
@@ -62,6 +63,7 @@ luohe-bot/
     ├── luohe_daemon.py   # 角色/提示词/触发规则/mcode 调用；也含 D-Bus 通知版值守
     ├── luohe_memory.py   # 记忆抽取 + 群成员画像
     ├── luohe_rag.py      # 知识库触发门控 + 检索 + 带出处参考块
+    ├── bio_graph.py      # 传记知识图谱召回：查询侧别名链接 + 1–2 跳 + 高置信线索（纯标准库）
     ├── luohe_trace.py    # 链路追踪：trace_id + JSONL 阶段事件
     ├── cleanup_sessions.py # 清理旧 mcode 单轮会话目录（cron 每日跑，默认 dry-run）
     ├── kb_search.py      # TF-IDF 知识库检索（KnowledgeBase）
@@ -141,6 +143,7 @@ bash stop.sh      # docker compose down
 | `MCODE_MODEL` | 模型 | `minimax/DeepSeek-Flash` |
 | `MCODE_EFFORT` | 默认思考力度 | `max` |
 | `MCODE_MODE` | mcode 会话模式：`auto` 按内容分流 / `standard` 完整会话 / `lightweight` 轻量会话 | `auto` |
+| `BIO_GRAPH` | 传记知识图谱召回开关（`off`/`0` 回退纯 TF-IDF） | `on` |
 | `LUOHE_DISPLAY` | X11 DISPLAY | `:1` |
 | `LUOHE_XAUTHORITY` | XAUTHORITY 路径 | `$HOME/.Xauthority` |
 | `LUOHE_TRACE` | 链路追踪开关（`0` 关闭） | 开启 |
@@ -170,6 +173,15 @@ bash stop.sh      # docker compose down
 5. 提示词要求：先「原文：」逐字引用，再口语解释，末尾括号标出处。
 
 没有知识库文件时 `luohe_rag` 会自动静默跳过，不影响其他功能。
+
+### 知识图谱召回（可选）
+
+同一知识库目录里放离线构建的图谱文件即可启用（不进仓库）：
+
+- `bio_graph.json`：`{version, books, persons, query_aliases, edges, stats}`。`edges` 每条都是带证据的边 `{s, r, o, chunk_id, evidence, conf, source}`，`evidence` 必须是该 `chunk_id` 原文里的连续逐字子串；`conf` 只取 `high` / `low`（关键属性边需 ≥2 个独立 chunk 支持才升 high）；`query_aliases` 是查询侧别名表（可含 `default: true` 的默认称谓映射，实体名/别名全部在数据文件里，代码不含真实姓名）。
+- `bio_graph_stamp.json`：`{corpus_sha256, corpus_lines, books: {书名: {min, max, count}}}`。运行时校验 corpus 指纹、行数与两本书 id 区间，不匹配即禁用并记 trace。
+
+召回流程：仅在门控 `should_retrieve` 通过后运行——查询侧别名最长匹配（专名优先；默认称谓只在句中没有其他实体、且不在「的」后时启用，并在参考块顶部标 `〔本问称谓：…〕`）→ 规则意图（配偶/师父/弟子/子女/祖孙/作传/事件/双实体关系）→ 1–2 跳 → 候选 `chunk_id` 回 `kb.chunks` 取原文 → 与 TF-IDF top-k 按 id 去重合并；线索证据块优先保留。参考块格式不变，另附 `〔图谱线索（非原文，可直接作为依据，引用标片段 #id；与原文冲突以原文为准）〕`。`trace` 里新增 `graph` 阶段（实体/意图/候选/耗时/禁用原因），`reference` 阶段在图谱命中时追加 `graph_used / graph_ids / merged_ids / total_chars / clue_chars / title_default_used`。
 
 ### 检索方案评测
 

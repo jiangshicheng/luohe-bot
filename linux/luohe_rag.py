@@ -23,6 +23,24 @@ _KB = None
 _KB_FAILED = False
 _KB_ERR = ""
 
+# 传记知识图谱召回（可选组件：bio_graph.py + 数据文件缺失/校验失败/关闭时静默回退）
+_BIO_GRAPH = None
+_BIO_GRAPH_TRIED = False
+_BIO_GRAPH_ERR = ""
+BIO_TOTAL_CHARS = 2000
+BIO_MAX_CHUNKS = 5
+BIO_CLUE_MAX_CHARS = 200
+BIO_CLUE_HEADER = "〔图谱线索（非原文，可直接作为依据，引用标片段 #id；与原文冲突以原文为准）〕"
+# 关系疑问词的同义说法：用于合并重排时给相关块加权（不改线索文本）
+BIO_WANT_EXTRA = {
+    "妻子": ("夫人", "老婆", "嫁"), "丈夫": ("丈夫", "老公"),
+    "师父": ("老师", "拜师", "恩师", "教拳", "传授"),
+    "弟子": ("徒弟", "弟子", "拜师", "门下"),
+    "女儿": ("女儿", "闺女"), "儿子": ("儿子",),
+    "父亲": ("父亲", "爸爸"), "母亲": ("母亲", "妈妈"),
+    "祖父": ("祖父", "爷爷"), "孙": ("孙子", "孙女"),
+}
+
 STRONG_RE = re.compile(
     r"梅花拳|梅花桩|梅拳|文武大法|拳理|拳谱|秘谱|口诀|心法|术语|五势|大势|小势|顺势|拗势|败势|"
     r"桩步|桩功|站桩|架子|成拳|拧拳|行步|浑元|聚气|无字真经|以武治心|气沉|内气|"
@@ -227,9 +245,272 @@ def search(query, k=3, private=False, trace_id=None):
     return out
 
 
+
+def _bio_graph_module():
+    try:
+        import bio_graph
+        return bio_graph
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _graph_recall(query, private=False, trace_id=None):
+    """门控通过且图谱开关打开时做图谱召回；返回 recall dict 或 None。
+
+    BIO_GRAPH=off / 门控不过 / 图谱未加载 / 图谱无命中 都返回 None，
+    调用方继续走原 TF-IDF 路径（关闭时 trace 事件与改动前一致）。
+    """
+    mod = _bio_graph_module()
+    if mod is None or not mod.is_enabled():
+        return None
+    ok, _detail = gate_decision(query, private=private)
+    if not ok:
+        return None
+    kb = _kb()
+    if kb is None:
+        return None
+    global _BIO_GRAPH, _BIO_GRAPH_TRIED, _BIO_GRAPH_ERR
+    if not _BIO_GRAPH_TRIED:
+        _BIO_GRAPH_TRIED = True
+        try:
+            _BIO_GRAPH, _BIO_GRAPH_ERR = mod.load_graph(getattr(kb, "dir", KB_DIR))
+        except Exception as e:  # noqa: BLE001
+            _BIO_GRAPH = None
+            _BIO_GRAPH_ERR = repr(e)
+    if _BIO_GRAPH is None:
+        if trace_id:
+            trace.emit(trace_id, "graph", ran=False, disabled=True,
+                       reason=_BIO_GRAPH_ERR or "unavailable")
+        return None
+    try:
+        return _BIO_GRAPH.recall(query)
+    except Exception as e:  # noqa: BLE001
+        if trace_id:
+            trace.emit(trace_id, "graph", ran=False, disabled=True,
+                       reason="recall_error:%r" % (e,))
+        return None
+
+
+def _format_source_chunk(c, max_chars):
+    """按现行来源格式渲染一个参考块（与原 reference_for 里的格式逐字一致）。"""
+    book = (c.get("book") or "中国梅花桩文武大法").strip()
+    loc = " · ".join(x for x in (c.get("chapter"), c.get("section")) if x) or "正文"
+    cid = c.get("id")
+    src = "《%s》%s" % (book, loc)
+    if cid is not None:
+        try:
+            src += "（片段 #%s，knowledge/梅花桩文武大法/corpus.jsonl 第 %d 行）" % (cid, int(cid) + 1)
+        except Exception:  # noqa: BLE001
+            src += "（片段 #%s）" % (cid,)
+    text = re.sub(r"\s+", " ", c.get("text") or "").strip()
+    if len(text) > max_chars:
+        text = text[:max_chars] + "…"
+    return "〔来源：%s〕%s" % (src, text)
+
+
+def _bigrams(text):
+    t = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", text or "")
+    out = set()
+    for seg in t.split():
+        if len(seg) >= 2:
+            for i in range(len(seg) - 1):
+                out.add(seg[i:i + 2])
+    return out
+
+
+def _build_graph_reference(kb, hits, gr, max_chars):
+    """把图谱候选 chunk 与 TF-IDF hits 按 id 去重合并，套硬预算。返回 (text, meta) 或 None。"""
+    id_map = {}
+    for c in kb.chunks:
+        if isinstance(c, dict) and c.get("id") is not None:
+            try:
+                id_map[int(c["id"])] = c
+            except Exception:  # noqa: BLE001
+                continue
+    graph_chunks = []
+    seen = set()
+    for cid in gr.get("chunk_ids") or []:
+        try:
+            ci = int(cid)
+        except Exception:  # noqa: BLE001
+            continue
+        c = id_map.get(ci)
+        if c is not None and ci not in seen:
+            seen.add(ci)
+            graph_chunks.append(c)
+    if not graph_chunks:
+        return None
+    # 图谱候选与 TF-IDF 命中联合重排：图谱位置分 + TF-IDF 位置分 + 查询实词 bigram 与块全文重叠
+    qgrams = set(gr.get("qgrams") or [])
+    for w in gr.get("wanted") or []:
+        for kw in BIO_WANT_EXTRA.get(w, ()):
+            for i in range(len(kw) - 1):
+                qgrams.add(kw[i:i + 2])
+    g_bonus = (2.5, 2.0, 1.5, 1.0, 0.5, 0.25)
+    h_bonus = (1.5, 1.0, 0.7, 0.4, 0.2, 0.1)
+    cands = {}
+    for i, c in enumerate(graph_chunks):
+        try:
+            cid = int(c["id"])
+        except Exception:  # noqa: BLE001
+            continue
+        cands[cid] = {"chunk": c, "base": g_bonus[i] if i < len(g_bonus) else 0.1, "gidx": i, "hidx": 99}
+    for i, h in enumerate(hits or []):
+        hid = h.get("id")
+        try:
+            hik = int(hid)
+        except Exception:  # noqa: BLE001
+            hik = hid
+        if hik in seen:
+            continue
+        base = h_bonus[i] if i < len(h_bonus) else 0.05
+        if hik in cands:
+            cands[hik]["base"] += base
+            cands[hik]["hidx"] = min(cands[hik]["hidx"], i)
+        else:
+            cands[hik] = {"chunk": id_map.get(hik, h) if isinstance(hik, int) else h,
+                          "base": base, "gidx": 99, "hidx": i}
+    ordered = []
+    for cid, info in cands.items():
+        try:
+            txt = info["chunk"].get("text") or ""
+            ov = len(qgrams & _bigrams(txt))
+            sc = info["base"] + min(ov, 6)
+        except Exception:  # noqa: BLE001
+            sc = info["base"]
+        try:
+            ck = int(cid)
+        except Exception:  # noqa: BLE001
+            ck = 10 ** 9
+        ordered.append((-sc, -info["base"], info["gidx"], info["hidx"], ck, info["chunk"]))
+    ordered.sort(key=lambda x: x[:5])
+    merged = [x[5] for x in ordered]
+
+    titles = gr.get("default_titles") or []
+    map_line = ""
+    if titles:
+        pairs = ["%s＝%s" % (d.get("alias"), d.get("target"))
+                 for d in titles if d.get("alias") and d.get("target")]
+        if pairs:
+            map_line = "〔本问称谓：%s〕" % "；".join(pairs)
+
+    clues = gr.get("clues") or []
+
+    def build_clue(selected=None):
+        lines = []
+        total = len(BIO_CLUE_HEADER)
+        for c in clues:
+            cids = []
+            for x in c.get("chunk_ids") or []:
+                try:
+                    xi = int(x)
+                except Exception:  # noqa: BLE001
+                    continue
+                if selected is not None and xi not in selected:
+                    continue
+                cids.append(xi)
+            if not cids:
+                continue
+            line = "• %s（片段 %s）" % (c.get("text") or "", "、".join("#%d" % x for x in cids))
+            if total + 1 + len(line) > BIO_CLUE_MAX_CHARS:
+                break
+            lines.append(line)
+            total += 1 + len(line)
+        if not lines:
+            return ""
+        return BIO_CLUE_HEADER + "\n" + "\n".join(lines)
+
+    clue_est = build_clue(None)
+    reserved = len(map_line) + (1 if map_line else 0) + len(clue_est) + (1 if clue_est else 0)
+    remaining = max(0, BIO_TOTAL_CHARS - reserved)
+    chunk_lines = []
+    selected_ids = []
+    for c in merged[:BIO_MAX_CHUNKS]:
+        line = _format_source_chunk(c, max_chars)
+        if len(line) + 1 > remaining:
+            prefix = line.split("〕", 1)[0] + "〕"
+            room = remaining - len(prefix) - 2
+            if room < 30:
+                break
+            body = re.sub(r"\s+", " ", c.get("text") or "").strip()
+            line = prefix + body[:room] + "…"
+        chunk_lines.append(line)
+        remaining -= len(line) + 1
+        try:
+            selected_ids.append(int(c.get("id")))
+        except Exception:  # noqa: BLE001
+            selected_ids.append(c.get("id"))
+    if not chunk_lines:
+        return None
+    selected_set = set(selected_ids)
+    clue_final = build_clue(selected_set)
+
+    # 同章节目录：仅当预算还有余量时附加
+    catalog_line = ""
+    try:
+        top = merged[0]
+        tbook = (top.get("book") or "中国梅花桩文武大法").strip()
+        tchap = (top.get("chapter") or "").strip()
+        if tchap:
+            secs = []
+            for c in kb.chunks:
+                if (c.get("book") or "中国梅花桩文武大法").strip() != tbook:
+                    continue
+                if (c.get("chapter") or "").strip() != tchap:
+                    continue
+                s = (c.get("section") or "").strip()
+                if s and s not in secs:
+                    secs.append(s)
+            if len(secs) >= 2:
+                cand = "〔同章节目录：《%s》%s：%s〕" % (tbook, tchap, "；".join(secs))
+                used = len("\n".join([x for x in [map_line, clue_final] + chunk_lines if x]))
+                if used + 1 + len(cand) <= BIO_TOTAL_CHARS:
+                    catalog_line = cand
+    except Exception:  # noqa: BLE001
+        catalog_line = ""
+    lines = [x for x in ([map_line] + ([clue_final] if clue_final else []) + chunk_lines +
+                         ([catalog_line] if catalog_line else [])) if x]
+    ref_text = "\n".join(lines)
+    meta = {
+        "graph_ids": [int(c["id"]) for c in graph_chunks if int(c["id"]) in selected_set],
+        "merged_ids": selected_ids,
+        "clue_chars": len(clue_final),
+        "title_default_used": [d.get("alias") for d in titles if d.get("alias")],
+        "has_catalog": bool(catalog_line),
+    }
+    return ref_text, meta
+
 def reference_for(query, k=3, max_chars=520, private=False, trace_id=None):
     """返回给 LLM 的检索参考文本；无命中/不该查时返回空串。"""
     hits = search(query, k=k, private=private, trace_id=trace_id)
+    gr = _graph_recall(query, private=private, trace_id=trace_id)
+    if gr and gr.get("chunk_ids"):
+        kb = _kb()
+        if kb is not None:
+            built = _build_graph_reference(kb, hits, gr, max_chars)
+            if built is not None:
+                ref_text, meta = built
+                if trace_id:
+                    trace.emit(trace_id, "graph", ran=True,
+                               entities=gr.get("entities") or [],
+                               default_titles=gr.get("default_titles") or [],
+                               unresolved_titles=gr.get("unresolved_titles") or [],
+                               intent=gr.get("intent") or "none",
+                               wanted=gr.get("wanted") or [],
+                               candidate_ids=gr.get("chunk_ids") or [],
+                               clues=len(gr.get("clues") or []),
+                               ms=gr.get("ms"))
+                    trace.emit(trace_id, "reference", hits=len(hits), chars=len(ref_text),
+                               max_chars=max_chars, has_ref=bool(ref_text),
+                               has_catalog=meta.get("has_catalog", False),
+                               ids=[h.get("id") for h in hits],
+                               graph_used=True,
+                               graph_ids=meta.get("graph_ids", []),
+                               merged_ids=meta.get("merged_ids", []),
+                               total_chars=len(ref_text),
+                               clue_chars=meta.get("clue_chars", 0),
+                               title_default_used=meta.get("title_default_used", []))
+                return ref_text
     if not hits:
         trace.emit(trace_id, "reference", hits=0, chars=0, max_chars=max_chars,
                    has_ref=False, ids=[])

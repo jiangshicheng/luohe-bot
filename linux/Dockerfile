@@ -37,7 +37,7 @@ RUN mkdir -p /home/luohe /data/work \
  && ln -sfn /home/luohe/.minimax-code "$root_home/.minimax-code" \
  && ln -sfn /home/luohe/.minimax "$root_home/.minimax"
 
-COPY kb_search.py linux_cu.py linux_send.py luohe_daemon.py luohe_memory.py \
+COPY bio_graph.py kb_search.py linux_cu.py linux_send.py luohe_daemon.py luohe_memory.py \
      luohe_rag.py luohe_trace.py luohe_watch.py /app/
 RUN chmod +x /app/*.py
 
