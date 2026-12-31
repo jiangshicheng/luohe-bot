@@ -44,10 +44,16 @@ _DEFAULT_WORD = {
 
 # 常见姓氏：裸称谓紧跟姓氏（如「冯老师」「王师傅」）时不启用默认映射，标 unresolved
 _COMMON_SURNAMES = set(
-    "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾萧田董袁潘于蒋蔡余杜叶"
+    "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁宋唐许韩冯邓曹彭曾萧田董袁潘于蒋蔡余杜叶"
     "程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛"
-    "郝龚邵万钱严覃武戴莫孔向汤"
+    "郝龚邵万钱严覃武戴莫孔汤"
 )
+# 称谓前两字若是这些常见词，前一字不按姓氏处理（如「关于老师」「谢谢老师」「历史老师」）
+_SURNAME_PREFIX_WORDS = {
+    "关于", "对于", "由于", "至于", "明白", "对方", "习武", "练武", "谢谢", "感谢",
+    "担任", "其余", "课程", "历史", "请问", "请教", "告诉", "询问", "致敬", "别的",
+    "这是", "那是", "我的", "你的", "他的", "她的", "一位", "哪位", "这位", "那位",
+}
 
 _STOP_RE = re.compile(
     "(是谁|什么|怎么样|怎么|怎样|请问|一下|介绍|讲讲|说说|关于|哪个|哪些|哪一年|"
@@ -266,9 +272,11 @@ class BioGraph:
                     start = i + 1
                     continue
                 prev = q[i - 1] if i > 0 else ""
+                prev2 = q[i - 2:i] if i >= 2 else ""
                 for k in range(i, j):
                     taken[k] = True
-                if prev == "的" or prev in _COMMON_SURNAMES or has_specific:
+                if (prev == "的" or has_specific or
+                        (prev in _COMMON_SURNAMES and prev2 not in _SURNAME_PREFIX_WORDS)):
                     unresolved.append(al)
                 else:
                     default_titles.append({"alias": al, "target": a["target"]})
