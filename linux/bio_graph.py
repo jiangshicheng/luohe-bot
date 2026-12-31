@@ -442,6 +442,7 @@ class BioGraph:
         if not wanted and _OVERVIEW_RE.search(residual):
             best = {}
             gchunk = {}
+            gfull = {}
             for idx in incident:
                 e = self.edges[idx]
                 if e.get("r") == EVENT_REL:
@@ -459,6 +460,9 @@ class BioGraph:
                     continue
                 cc = gchunk.setdefault(key, {})
                 cc[cid] = max(cc.get(cid, 0), ov)
+                o_name = e.get("o") or ""
+                if o_name and o_name in (e.get("evidence") or ""):
+                    gfull.setdefault(key, set()).add(cid)
             if best:
                 def _oref(key):
                     s, r, o = key
@@ -492,7 +496,8 @@ class BioGraph:
 
                 def _gchunks(key):
                     d = gchunk.get(key) or {}
-                    return sorted(d.keys(), key=lambda c: (-d.get(c, 0), c))
+                    named = gfull.get(key) or ()
+                    return sorted(d.keys(), key=lambda c: (0 if c in named else 1, -d.get(c, 0), c))
 
                 # 第一轮：每种关系类型取 1 组 1 块；第二轮补其余组；第三轮补高置信组第二块
                 taken_types = set()
