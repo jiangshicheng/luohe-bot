@@ -258,7 +258,7 @@ def build_context(is_private=False, sender=None, group=None):
             parts.append("【项目卡 project.md】\n" + proj)
         card = _member_card_for(PRIVATE_FOCUS)
         if card:
-            parts.append("【对方成员卡】\n" + card)
+            parts.append("【对方成员卡】（仅用于调整称呼、语气、详略和夸点，不要复述卡片内容或当成事实断言）\n" + card)
         try:
             import luohe_memory as mm
             extra = mm.other_groups_context()
@@ -280,7 +280,7 @@ def build_context(is_private=False, sender=None, group=None):
         if sender:
             mcard = _member_card_for(sender)
             if mcard:
-                parts.append("【当前说话人成员卡】\n" + mcard)
+                parts.append("【当前说话人成员卡】（仅用于调整称呼、语气、详略和夸点，不要复述卡片内容或当成事实断言）\n" + mcard)
         lines = _recent_dialogue_lines(MEM_CONTEXT_LIMIT, None)
     else:
         prof = GROUP_PROFILES.get(group) or {}

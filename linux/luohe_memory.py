@@ -6,8 +6,8 @@
   1. 记忆抽取器 extract_memories()：每 20 条新消息 / 每 30 分钟（或手动 --extract）
      输入最近 20 条 messages.jsonl + 新增 group_raw 原文 + 旧版 project.md / group_2027.md
      调 mcode exec --effort low 输出 JSON 补丁 → 去重 / 冲突标「待确认」→ .bak → 写回 auto 区
-  2. 群成员画像器 profile_members()：每日 23:00（或手动 --profile）
-     遍历 members.md 的 roster，只跑当日有新发言的人；输出成员卡，整段替换 ### 名称 段
+  2. 群成员画像器 profile_members()：每群每日 23:00 后一次（或手动 --profile [--group 群]）
+     遍历本群成员 roster，已建档成员只跑当日有新发言的人；输出八字段成员卡（含偏好/性格/特长），整段替换 ### 名称 段
   3. auto 区滚动归并 consolidate_memories()：tick 检查 + 手动 --consolidate
      超过 7 天的旧 auto bullet 或整卡超出 build_context 截断上限时，调 mcode 压成一条
      「历史摘要」放在 auto 区顶部；人工区与最近 bullet 原样保留
@@ -77,6 +77,10 @@ GROUPS_REGISTRY_FILE = os.path.join(MEMORY_DIR, "groups.json")
 OTHER_GROUPS_CTX_CAP = 2500
 PROFILE_HISTORY_LIMIT = 40
 BOT_SENDER_NAMES = {"洛河大王八", "洛书", "河图"}
+MEMBER_CARD_FIELDS = ("角色", "分工", "关注点", "偏好", "性格", "特长", "近况", "上次更新日")
+MEMBER_CARD_FIELD_MAX = 110      # 单字段正文字符上限
+MEMBER_CARD_MAX = 1800           # 整卡字符上限（8 字段后放宽，旧卡仍可读）
+MEMBER_CARD_USAGE = "仅用于调整称呼、语气、详略和夸点，不要复述卡片内容或当成事实断言"
 
 
 # ---------- 多群配置与路径（焦点群沿用旧文件，其他群按 slug 独立） ----------
@@ -389,7 +393,7 @@ def group_context_parts(group, sender=None, card_cap=GROUP_CAP, member_cap=1200)
         if mcard:
             if len(mcard) > member_cap:
                 mcard = mcard[:member_cap - 1] + "…"
-            parts.append("【当前说话人成员卡】\n" + mcard)
+            parts.append("【当前说话人成员卡】（%s）\n" % MEMBER_CARD_USAGE + mcard)
     return parts
 
 
@@ -414,7 +418,7 @@ def other_groups_context(cap=OTHER_GROUPS_CTX_CAP):
     text = "\n\n".join(blocks)
     if len(text) > cap:
         text = text[:cap - 1] + "…"
-    return "【其他群记忆】\n" + text
+    return "【其他群记忆】（成员卡%s）\n" % MEMBER_CARD_USAGE + text
 
 
 def _relevant_messages(group=None, cfg=None):
@@ -1004,25 +1008,69 @@ def replace_member_section(text, name, card_body, create=False):
     return res
 
 
+_CARD_FIELD_RE = re.compile(r"^-\s*([^：:]{1,8})[：:]\s*(.*)$")
+
+
 def _sanitize_card(card, today, name):
-    lines = []
-    for ln in (card or "").splitlines():
-        s = ln.rstrip()
-        if s.startswith("### "):
-            continue
-        if not s.strip():
+    order, fields, extras = [], {}, []
+    for raw in (card or "").splitlines():
+        s = raw.rstrip()
+        if not s.strip() or s.startswith("### "):
             continue
         if not s.lstrip().startswith("- "):
             s = "- " + s.lstrip()
-        lines.append(s)
-    if not lines:
+        m = _CARD_FIELD_RE.match(s)
+        label = m.group(1).strip() if m else ""
+        if m and label in MEMBER_CARD_FIELDS:
+            val = m.group(2).strip()
+            if len(val) > MEMBER_CARD_FIELD_MAX:
+                val = val[:MEMBER_CARD_FIELD_MAX - 1].rstrip() + "…"
+            if label not in fields:
+                order.append(label)
+            fields[label] = val
+        else:
+            extras.append(s)
+    if not order and not extras:
         return ""
-    if not any("上次更新日" in x for x in lines):
-        lines.append("- 上次更新日：%s" % today)
+    for k in ("偏好", "性格", "特长"):
+        if k in fields and not fields[k]:
+            fields[k] = "未体现"
+    if "上次更新日" not in fields:
+        order.append("上次更新日")
+        fields["上次更新日"] = today
+    lines = ["- %s：%s" % (k, fields[k]) for k in order]
+    lines.extend(extras)
     body = "\n".join(lines)
-    if len(body) > 1500:
-        return ""
+    if len(body) > MEMBER_CARD_MAX:
+        base = "\n".join("- %s：%s" % (k, fields[k]) for k in order)
+        room = MEMBER_CARD_MAX - len(base)
+        if room < 20:
+            return ""
+        kept, used = [], 0
+        for ex in extras:
+            if used + len(ex) + 1 > room:
+                break
+            kept.append(ex)
+            used += len(ex) + 1
+        body = "\n".join([base] + kept) if kept else base
     return body
+
+
+def _member_card_rules(scope, today):
+    return [
+        "1. 只写发言里能证实的事实和可观察到的沟通表现；不臆测、不贴人格标签、不编造没说过的事。",
+        "2. 八个字段：角色 / 分工 / 关注点 / 偏好 / 性格 / 特长 / 近况 / 上次更新日。旧卡里仍然有效的信息保留，新事实合并或替换过期信息。",
+        "3. 偏好：发言里表现出的偏好（希望被怎么称呼、回复风格/详略、口味、作息、喜欢被夸的点等），写成能指导回复的短句。",
+        "4. 性格：只写发言里能观察到的沟通风格（如说话直接、爱开玩笑、常用语气词），并用括号附简短依据（如「据 12-31 发言」）；不贴标签、不猜测动机；证据不足写「未体现」。",
+        "5. 特长：发言中展示过的技能、经验或擅长的事；证据不足写「未体现」。",
+        "6. 偏好/性格/特长供回复时调整称呼、语气、详略和夸点，不要写成对群友的评判。",
+        "7. 旧卡中已有的字段，%s没有新证据时必须原样保留旧值，不得清空也不得写成「未体现」；只有旧卡本来没有该字段时，才按发言归纳并填写，确实没有证据写「未体现」。" % scope,
+        "8. 每个字段写一句话、不超过 80 字；整张卡不超过 900 字。",
+        "9. card 字段输出完整成员卡正文：markdown 无序列表（每行以「- 」开头），不要 ### 标题，不要别的段落。",
+        "10. 近况写%s说过/做过的事（有日期带上）；上次更新日写 %s。" % (scope, today),
+        '11. %s没有产生任何可补充或修正的信息（包括偏好/性格/特长线索）就返回 {"skip": true}。' % scope,
+        '12. 输出格式：{"card":"- 角色：...\\n- 分工：...\\n- 关注点：...\\n- 偏好：...\\n- 性格：...\\n- 特长：...\\n- 近况：...\\n- 上次更新日：%s","new_facts":["..."]}' % today,
+    ]
 
 
 def _profile_prompt(name, card, rows, today):
@@ -1032,12 +1080,9 @@ def _profile_prompt(name, card, rows, today):
         "【任务】根据旧成员卡和 %s 今日（%s）在微信群的发言，更新这个成员的画像卡。" % (name, today),
         "",
         "【规则】",
-        "1. 只写发言里能证实的事实；不臆测性格，不编造没说过的事。",
-        "2. 五个字段：角色 / 分工 / 关注点 / 近况 / 上次更新日。旧卡里仍然有效的信息保留，新事实合并或替换过期信息。",
-        "3. card 字段输出完整成员卡正文：markdown 无序列表（每行以「- 」开头），不要 ### 标题，不要别的段落。",
-        "4. 近况写今天说过/做过的事（有日期带上）；上次更新日写 %s。" % today,
-        '5. 今日发言没有产生任何新信息就返回 {"skip": true}。',
-        '6. 输出格式：{"card":"- 角色：...\\n- 分工：...\\n- 关注点：...\\n- 近况：...\\n- 上次更新日：%s","new_facts":["..."]}' % today,
+    ]
+    lines.extend(_member_card_rules("今日发言", today))
+    lines += [
         "",
         "【旧成员卡】",
         card or "### " + name + "\n(暂无)",
@@ -1117,12 +1162,9 @@ def _group_profile_prompt(cfg, name, card, rows, today, scope):
         "【任务】根据旧成员卡和 %s 在「%s」%s的发言，更新这个成员的画像卡。" % (name, cfg["group"], scope),
         "",
         "【规则】",
-        "1. 只写发言里能证实的事实；不臆测性格，不编造没说过的事。",
-        "2. 五个字段：角色 / 分工 / 关注点 / 近况 / 上次更新日。旧卡里仍然有效的信息保留，新事实合并或替换过期信息。",
-        "3. card 字段输出完整成员卡正文：markdown 无序列表（每行以「- 」开头），不要 ### 标题，不要别的段落。",
-        "4. 近况写%s说过/做过的事（有日期带上）；上次更新日写 %s。" % (scope, today),
-        '5. 发言没有产生任何新信息就返回 {"skip": true}。',
-        '6. 输出格式：{"card":"- 角色：...\\n- 分工：...\\n- 关注点：...\\n- 近况：...\\n- 上次更新日：%s","new_facts":["..."]}' % today,
+    ]
+    lines.extend(_member_card_rules(scope, today))
+    lines += [
         "",
         "【旧成员卡】",
         card or "### " + name + "\n(暂无)",
