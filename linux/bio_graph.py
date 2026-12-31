@@ -55,6 +55,12 @@ _SURNAME_PREFIX_WORDS = {
     "这是", "那是", "我的", "你的", "他的", "她的", "一位", "哪位", "这位", "那位",
 }
 
+# 单实体泛问（人物关系/家庭/介绍/生平）走总览意图
+_OVERVIEW_RE = re.compile(r"(人物关系|关系|家庭|家人|亲人|亲属|介绍|生平)")
+# 总览时关系类型的展示优先级（身份关系在前，作传在后）
+_REL_PRIORITY = {"配偶": 0, "师父": 1, "弟子": 2, "父亲": 3, "母亲": 4, "女儿": 5, "儿子": 6,
+                 "子女": 6, "祖父": 7, "孙": 8, "作传": 9}
+
 _STOP_RE = re.compile(
     "(是谁|什么|怎么样|怎么|怎样|请问|一下|介绍|讲讲|说说|关于|哪个|哪些|哪一年|"
     "在哪里|哪里|哪儿|多少年|多少岁|多少|几个|几位|几次|多久|多长时间|什么时候|"
@@ -428,6 +434,136 @@ class BioGraph:
             if paths:
                 out["intent"] = "relation"
                 out["chunk_ids"] = paths[:6]
+                out["ms"] = round((time.time() - t0) * 1000, 2)
+                return out
+
+        # 2.5) 单实体泛问人物关系（如「燕老师的人物关系」「介绍下韩其昌」）：
+        # 汇总该实体全部非事件关系组，按关系类型轮转取块；高置信组出线索，低置信只扩召回
+        if not wanted and _OVERVIEW_RE.search(residual):
+            best = {}
+            gchunk = {}
+            for idx in incident:
+                e = self.edges[idx]
+                if e.get("r") == EVENT_REL:
+                    continue
+                key = (e["s"], e.get("r"), e["o"])
+                sc = 2.0 if e.get("conf") == "high" else 1.0
+                ov = len(qgrams & self._egrams[idx])
+                sc += 0.2 * min(ov, 3)
+                cur = best.get(key)
+                if cur is None or sc > cur["score"]:
+                    best[key] = {"idx": idx, "score": sc}
+                try:
+                    cid = int(e["chunk_id"])
+                except Exception:  # noqa: BLE001
+                    continue
+                cc = gchunk.setdefault(key, {})
+                cc[cid] = max(cc.get(cid, 0), ov)
+            if best:
+                def _oref(key):
+                    s, r, o = key
+                    if r == MASTER_REL:
+                        return "师父" if s in eset else "弟子"
+                    if r == SPOUSE_REL:
+                        return "配偶"
+                    if s in eset:
+                        return r
+                    return {"父亲": "子女", "母亲": "子女", "女儿": "子女", "儿子": "子女",
+                            "祖父": "孙", "孙": "祖父"}.get(r, r)
+
+                items = list(best.values())
+                for it in items:
+                    e = self.edges[it["idx"]]
+                    it["_key"] = (e["s"], e.get("r"), e["o"])
+                items.sort(key=lambda it: (
+                    _REL_PRIORITY.get(_oref(it["_key"]), 10),
+                    0 if self.edges[it["idx"]].get("conf") == "high" else 1,
+                    -it["score"],
+                    int(self.edges[it["idx"]]["chunk_id"])))
+                cids = []
+
+                def _add(c):
+                    try:
+                        c = int(c)
+                    except Exception:  # noqa: BLE001
+                        return
+                    if c not in cids:
+                        cids.append(c)
+
+                def _gchunks(key):
+                    d = gchunk.get(key) or {}
+                    return sorted(d.keys(), key=lambda c: (-d.get(c, 0), c))
+
+                # 第一轮：每种关系类型取 1 组 1 块；第二轮补其余组；第三轮补高置信组第二块
+                taken_types = set()
+                used_groups = set()
+                for it in items:
+                    if len(cids) >= 6:
+                        break
+                    dr = _oref(it["_key"])
+                    if dr in taken_types:
+                        continue
+                    chs = _gchunks(it["_key"])
+                    if not chs:
+                        continue
+                    taken_types.add(dr)
+                    used_groups.add(it["_key"])
+                    _add(chs[0])
+                for it in items:
+                    if len(cids) >= 6:
+                        break
+                    if it["_key"] in used_groups:
+                        continue
+                    chs = _gchunks(it["_key"])
+                    if not chs:
+                        continue
+                    used_groups.add(it["_key"])
+                    _add(chs[0])
+                for it in items:
+                    if len(cids) >= 6:
+                        break
+                    if self.edges[it["idx"]].get("conf") != "high":
+                        continue
+                    for c in _gchunks(it["_key"])[1:]:
+                        if len(cids) >= 6:
+                            break
+                        _add(c)
+                cids = cids[:6]
+                out["intent"] = "overview"
+                out["chunk_ids"] = cids
+                cset = set(cids)
+                # 每个入选块附一条关系证据锚点，供参考块按锚点截取更贴题的片段
+                anchors = {}
+                anchor_rank = {}
+                for idx in incident:
+                    e = self.edges[idx]
+                    if e.get("r") == EVENT_REL:
+                        continue
+                    try:
+                        cid = int(e["chunk_id"])
+                    except Exception:  # noqa: BLE001
+                        continue
+                    ev = (e.get("evidence") or "").strip()
+                    if cid not in cset or not ev:
+                        continue
+                    # 优先用「查询实体作主语、且是关系边」的证据做锚点
+                    rk = 0 if (e.get("s") in eset and e.get("r") in _DEFAULT_WORD) else 1
+                    if cid not in anchors or rk < anchor_rank.get(cid, 9):
+                        anchors[cid] = ev
+                        anchor_rank[cid] = rk
+                if anchors:
+                    out["anchors"] = anchors
+                clues = []
+                total = 0
+                for g0 in self._clue_groups(items):
+                    gc = [c for c in sorted(g0["chunk_ids"]) if c in cset]
+                    if not gc:
+                        continue
+                    if len(clues) >= 3 or total + len(g0["text"]) > 160:
+                        break
+                    clues.append({"text": g0["text"], "chunk_ids": gc})
+                    total += len(g0["text"])
+                out["clues"] = clues
                 out["ms"] = round((time.time() - t0) * 1000, 2)
                 return out
 

@@ -308,6 +308,16 @@ def _format_source_chunk(c, max_chars):
     return "〔来源：%s〕%s" % (src, text)
 
 
+# 参考块敏感内容守卫：用户没问到时跳过高敏感原文块，避免上游内容审核把整条请求拦掉
+_REF_SENS_RE = re.compile(r"文化大革命|文革|红卫兵|大字报|批斗|走资派|保皇派|造反派|牛鬼蛇神|武斗|反右|右派")
+
+
+def _ref_chunk_blocked(chunk, query):
+    if _REF_SENS_RE.search(query or ""):
+        return False
+    return bool(_REF_SENS_RE.search((chunk or {}).get("text") or ""))
+
+
 def _bigrams(text):
     t = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", text or "")
     out = set()
@@ -318,7 +328,26 @@ def _bigrams(text):
     return out
 
 
-def _build_graph_reference(kb, hits, gr, max_chars):
+def _format_overview_chunk(c, cap, anchor):
+    """总览意图的块摘录：有证据锚点时优先展示锚点附近的 cap 字窗口。"""
+    line = _format_source_chunk(c, cap)
+    if not anchor:
+        return line
+    body = re.sub(r"\s+", " ", c.get("text") or "").strip()
+    if anchor in body[:min(cap, len(body))]:
+        return line
+    pos = body.find(anchor)
+    if pos < 0:
+        return line
+    start = max(0, pos - 30)
+    snip = ("…" if start > 0 else "") + body[start:start + cap]
+    if start + cap < len(body):
+        snip += "…"
+    prefix = line.split("〕", 1)[0] + "〕"
+    return prefix + snip
+
+
+def _build_graph_reference(kb, hits, gr, max_chars, query=""):
     """把图谱候选 chunk 与 TF-IDF hits 按 id 去重合并，套硬预算。返回 (text, meta) 或 None。"""
     id_map = {}
     for c in kb.chunks:
@@ -336,6 +365,8 @@ def _build_graph_reference(kb, hits, gr, max_chars):
             continue
         c = id_map.get(ci)
         if c is not None and ci not in seen:
+            if _ref_chunk_blocked(c, query):
+                continue
             seen.add(ci)
             graph_chunks.append(c)
     if not graph_chunks:
@@ -347,6 +378,9 @@ def _build_graph_reference(kb, hits, gr, max_chars):
             for i in range(len(kw) - 1):
                 qgrams.add(kw[i:i + 2])
     g_bonus = (2.5, 2.0, 1.5, 1.0, 0.5, 0.25)
+    if gr.get("intent") == "overview":
+        # 总览意图以图谱的关系块为主，TF-IDF 命中只作补充
+        g_bonus = tuple(x + 1.5 for x in g_bonus)
     h_bonus = (1.5, 1.0, 0.7, 0.4, 0.2, 0.1)
     cands = {}
     for i, c in enumerate(graph_chunks):
@@ -363,13 +397,15 @@ def _build_graph_reference(kb, hits, gr, max_chars):
             hik = hid
         if hik in seen:
             continue
+        hchunk = id_map.get(hik, h) if isinstance(hik, int) else h
+        if _ref_chunk_blocked(hchunk, query):
+            continue
         base = h_bonus[i] if i < len(h_bonus) else 0.05
         if hik in cands:
             cands[hik]["base"] += base
             cands[hik]["hidx"] = min(cands[hik]["hidx"], i)
         else:
-            cands[hik] = {"chunk": id_map.get(hik, h) if isinstance(hik, int) else h,
-                          "base": base, "gidx": 99, "hidx": i}
+            cands[hik] = {"chunk": hchunk, "base": base, "gidx": 99, "hidx": i}
     ordered = []
     for cid, info in cands.items():
         try:
@@ -425,15 +461,38 @@ def _build_graph_reference(kb, hits, gr, max_chars):
     remaining = max(0, BIO_TOTAL_CHARS - reserved)
     chunk_lines = []
     selected_ids = []
+    is_overview = gr.get("intent") == "overview"
+    anchors = gr.get("anchors") or {}
+    per_cap = min(max_chars, 240) if is_overview else max_chars
     for c in merged[:BIO_MAX_CHUNKS]:
-        line = _format_source_chunk(c, max_chars)
-        if len(line) + 1 > remaining:
-            prefix = line.split("〕", 1)[0] + "〕"
-            room = remaining - len(prefix) - 2
-            if room < 30:
-                break
-            body = re.sub(r"\s+", " ", c.get("text") or "").strip()
-            line = prefix + body[:room] + "…"
+        if is_overview:
+            cid = c.get("id")
+            try:
+                anc = anchors.get(int(cid)) or anchors.get(cid) or ""
+            except Exception:  # noqa: BLE001
+                anc = ""
+            anc = re.sub(r"\s+", " ", anc).strip()
+            line = _format_overview_chunk(c, per_cap, anc)
+            if len(line) + 1 > remaining:
+                prefix = line.split("〕", 1)[0] + "〕"
+                room = remaining - len(prefix) - 2
+                if room < 30:
+                    break
+                body = re.sub(r"\s+", " ", c.get("text") or "").strip()
+                if anc and anc not in body[:room]:
+                    pos = body.find(anc)
+                    if pos > 0:
+                        body = "…" + body[max(0, pos - 30):]
+                line = prefix + body[:room] + "…"
+        else:
+            line = _format_source_chunk(c, max_chars)
+            if len(line) + 1 > remaining:
+                prefix = line.split("〕", 1)[0] + "〕"
+                room = remaining - len(prefix) - 2
+                if room < 30:
+                    break
+                body = re.sub(r"\s+", " ", c.get("text") or "").strip()
+                line = prefix + body[:room] + "…"
         chunk_lines.append(line)
         remaining -= len(line) + 1
         try:
@@ -487,7 +546,7 @@ def reference_for(query, k=3, max_chars=520, private=False, trace_id=None):
     if gr and gr.get("chunk_ids"):
         kb = _kb()
         if kb is not None:
-            built = _build_graph_reference(kb, hits, gr, max_chars)
+            built = _build_graph_reference(kb, hits, gr, max_chars, query=query)
             if built is not None:
                 ref_text, meta = built
                 if trace_id:
