@@ -31,6 +31,7 @@ BIO_TOTAL_CHARS = 2000
 BIO_MAX_CHUNKS = 5
 BIO_CLUE_MAX_CHARS = 200
 BIO_CLUE_HEADER = "〔图谱线索（非原文，可直接作为依据，引用标片段 #id；与原文冲突以原文为准）〕"
+BIO_OVERVIEW_NOTE = "〔人物关系均按自传原文记载分列：回答请写明“据自传原文”并标片段号；不同原文记载勿合并推断〕"
 # 关系疑问词的同义说法：用于合并重排时给相关块加权（不改线索文本）
 BIO_WANT_EXTRA = {
     "妻子": ("夫人", "老婆", "嫁"), "丈夫": ("丈夫", "老公"),
@@ -457,11 +458,13 @@ def _build_graph_reference(kb, hits, gr, max_chars, query=""):
         return BIO_CLUE_HEADER + "\n" + "\n".join(lines)
 
     # 线索区固定按上限（200 字）预留，保证原文块 ≤ BIO_TOTAL_CHARS - 200（即 ≤1800 字）
-    reserved = len(map_line) + (1 if map_line else 0) + BIO_CLUE_MAX_CHARS + 1
+    is_overview = gr.get("intent") == "overview"
+    ov_note = BIO_OVERVIEW_NOTE if is_overview else ""
+    reserved = (len(map_line) + (1 if map_line else 0) + (len(ov_note) + 1 if ov_note else 0) +
+                BIO_CLUE_MAX_CHARS + 1)
     remaining = max(0, BIO_TOTAL_CHARS - reserved)
     chunk_lines = []
     selected_ids = []
-    is_overview = gr.get("intent") == "overview"
     anchors = gr.get("anchors") or {}
     per_cap = min(max_chars, 240) if is_overview else max_chars
     for c in merged[:BIO_MAX_CHUNKS]:
@@ -522,12 +525,12 @@ def _build_graph_reference(kb, hits, gr, max_chars, query=""):
                     secs.append(s)
             if len(secs) >= 2:
                 cand = "〔同章节目录：《%s》%s：%s〕" % (tbook, tchap, "；".join(secs))
-                used = len("\n".join([x for x in [map_line, clue_final] + chunk_lines if x]))
+                used = len("\n".join([x for x in [map_line, ov_note, clue_final] + chunk_lines if x]))
                 if used + 1 + len(cand) <= BIO_TOTAL_CHARS:
                     catalog_line = cand
     except Exception:  # noqa: BLE001
         catalog_line = ""
-    lines = [x for x in ([map_line] + ([clue_final] if clue_final else []) + chunk_lines +
+    lines = [x for x in ([map_line, ov_note] + ([clue_final] if clue_final else []) + chunk_lines +
                          ([catalog_line] if catalog_line else [])) if x]
     ref_text = "\n".join(lines)
     meta = {
@@ -536,6 +539,7 @@ def _build_graph_reference(kb, hits, gr, max_chars, query=""):
         "clue_chars": len(clue_final),
         "title_default_used": [d.get("alias") for d in titles if d.get("alias")],
         "has_catalog": bool(catalog_line),
+        "overview_note": bool(ov_note),
     }
     return ref_text, meta
 
